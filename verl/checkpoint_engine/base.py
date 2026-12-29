@@ -669,31 +669,33 @@ class CheckpointEngineManager:
     def add_replicas(self, replicas: list[RolloutReplica]):
         """Add rollout replicas to the manager for elastic scale up, will rebuild process group.
 
-        Only for a manager that keeps its own replicas.
+        Only for a manager that keeps its own replicas. A manager that works on a
+        rollout pool has nothing to add here: the pool owns its replicas and every
+        weight update reads the live targets from it (:meth:`_pool_targets`), so
+        scaling out goes through ``LLMServerManager.scale_out`` instead.
 
         Args:
             replicas: The list of rollout replicas to add.
         """
         if self._rollout_pool is not None:
-            raise RuntimeError(
-                "Cannot add replicas to a manager that works on a rollout pool: "
-                "its replicas are owned by the LLMServerManager actor."
-            )
+            # No-op by design: the next update's _pool_targets() query sees replicas
+            # added/removed through the pool manager.
+            return
         self.replicas.extend(replicas)
 
     def remove_replicas(self, replicas: list[RolloutReplica]):
         """Remove rollout replicas from the manager for elastic scale down, will rebuild process group.
 
-        Only for a manager that keeps its own replicas.
+        Only for a manager that keeps its own replicas. A manager that works on a
+        rollout pool drops replicas through ``LLMServerManager.scale_in``; its
+        next weight update no longer reaches them without any call here.
 
         Args:
             replicas: The list of rollout replicas to remove.
         """
         if self._rollout_pool is not None:
-            raise RuntimeError(
-                "Cannot remove replicas from a manager that works on a rollout pool: "
-                "its replicas are owned by the LLMServerManager actor."
-            )
+            # No-op by design: the pool owns the replica list and _pool_targets() queries it each update.
+            return
         replicas_set = set(replicas)
         self.replicas = [r for r in self.replicas if r not in replicas_set]
 

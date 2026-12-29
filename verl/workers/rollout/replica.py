@@ -83,6 +83,34 @@ async def finish_replicas_after_drain(replicas, finish_method: str) -> None:
     await asyncio.gather(*[getattr(replica, finish_method)() for replica in replicas])
 
 
+def _pinned_node_manager_address(node_id: str, needed_devices: int) -> str:
+    """Resolve a Ray node id to its ``NodeManagerAddress`` for ``node:<ip>`` pinning.
+
+    Fails loud before any placement group is requested instead of letting an
+    unschedulable group wait forever: an unknown node id, a dead node or a node
+    without enough free devices to host the replica raises here. The free-device
+    count is the cluster's snapshot at call time, so a placement group that loses
+    a scheduling race after this check still has to wait in Ray.
+    """
+    nodes = {str(node["NodeID"]): node for node in ray.nodes() if node.get("NodeID")}
+    node = nodes.get(str(node_id))
+    if node is None:
+        raise ValueError(
+            f"cannot pin a replica to Ray node {node_id!r}: no such node in the cluster (known nodes: {sorted(nodes)})"
+        )
+    if not node.get("Alive", False):
+        raise ValueError(f"cannot pin a replica to Ray node {node_id!r}: the node is not alive")
+    resource_name = get_platform().ray_resource_name()
+    available = ray._private.state.available_resources_per_node().get(str(node_id), {})
+    free = available.get(resource_name, 0)
+    if free < needed_devices:
+        raise ValueError(
+            f"cannot pin a replica to Ray node {node_id!r} ({node.get('NodeManagerAddress')}): "
+            f"{free} free {resource_name} device(s) < {needed_devices} required"
+        )
+    return str(node["NodeManagerAddress"])
+
+
 class TokenOutput(BaseModel):
     token_ids: list[int]
     """response token ids"""
@@ -411,7 +439,9 @@ class RolloutReplica(ABC):
         self.workers = worker_group.workers
         await self.launch_servers()
 
-    async def prepare_standalone(self, resource_pool: Optional[RayResourcePool] = None):
+    async def prepare_standalone(
+        self, resource_pool: Optional[RayResourcePool] = None, *, node_id: Optional[str] = None
+    ):
         """Create the resource pool and the worker group of a standalone replica.
 
         The placement group of a pool it creates is awaited, not waited for, so
@@ -423,6 +453,11 @@ class RolloutReplica(ABC):
                 per-replica pool as before. Callers that already sliced a parent
                 pool (e.g. async-RL) pass the slice here so replica placement
                 stays under their ResourcePoolManager.
+            node_id: Optional Ray node id to pin the replica's placement groups to
+                (elastic scale-out onto a chosen or spare node). Only valid when
+                this call creates the pool and the replica fits on one node; the
+                node must exist, be alive and have enough free devices, or a
+                ``ValueError`` is raised before any placement group is requested.
 
         TPU, with more than one slice per pool: the platform object records
         slice claims per process, and standalone replicas are created in the
@@ -432,6 +467,17 @@ class RolloutReplica(ABC):
         Ray), run such jobs on one slice per pool.
         """
         self.rollout_mode = RolloutMode.STANDALONE
+        if node_id is not None:
+            if resource_pool is not None:
+                raise ValueError(
+                    f"replica {self.replica_rank}: node_id pinning requires prepare_standalone() to create "
+                    "its own resource pool; a caller-supplied pool already fixes placement"
+                )
+            if self.nnodes != 1:
+                raise ValueError(
+                    f"replica {self.replica_rank}: node_id pinning requires a single-node replica "
+                    f"(nnodes={self.nnodes}); one node id cannot place a replica spanning several nodes"
+                )
         # Ownership must be decided before the branch below replaces a None
         # pool with a self-created one; a failed launch only releases owned pools.
         owns_resource_pool = resource_pool is None
@@ -445,11 +491,14 @@ class RolloutReplica(ABC):
             resource_pool_spec = {
                 resource_pool_name: [self.gpus_per_replica_node] * self.nnodes,
             }
-            resource_pool_manager = ResourcePoolManager(
-                resource_pool_spec=resource_pool_spec,
-                mapping=None,
-                max_colocate_count=2,
-            )
+            pool_kwargs = {"resource_pool_spec": resource_pool_spec, "mapping": None, "max_colocate_count": 2}
+            if node_id is not None:
+                # Resolve off the manager actor's event loop: the node table and the
+                # free-resource snapshot are blocking cluster queries.
+                pool_kwargs["node_ip"] = await asyncio.to_thread(
+                    _pinned_node_manager_address, str(node_id), self.gpus_per_replica_node
+                )
+            resource_pool_manager = ResourcePoolManager(**pool_kwargs)
             resource_pool_manager.create_resource_pool()
             resource_pool = resource_pool_manager.resource_pool_dict[resource_pool_name]
         self._owns_standalone_resource_pool = owns_resource_pool

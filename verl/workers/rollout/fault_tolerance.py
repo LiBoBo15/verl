@@ -956,8 +956,12 @@ class ReplicaFaultSupervisor:
     # ── helpers ───────────────────────────────────────────────────────────────
 
     @staticmethod
-    def _replica_key(replica) -> str:
+    def replica_key(replica) -> str:
+        """The supervisor's key of a replica: its rank plus its name suffix."""
         return f"{replica.replica_rank}{getattr(replica, 'name_suffix', '') or ''}"
+
+    _replica_key = replica_key
+    """Internal alias kept for the supervisor's own call sites."""
 
     def _graceful_timeout(self, name: str) -> float:
         """One graceful-removal timeout from ``fault_tolerance.graceful_removal`` (with defaults)."""
@@ -1944,6 +1948,49 @@ class ReplicaFaultSupervisor:
             self._manager.mark_fatal(message)
 
     # ── membership authority ──────────────────────────────────────────────────
+
+    def register_member(self, replica) -> str:
+        """Admit a replica that joined the supervised pool after the pool was created
+        (elastic scale out).
+
+        The replica starts COLD_START: it is syncable, so the next weight update
+        installs the current weights on it, and it only enters the load balancer
+        through the promotion gate (``_promote`` -> ``_register``) once that sync
+        completed and the replica verified holding the synced version. Stale per-key
+        state is dropped first; ranks are never reused, but a fresh member must not
+        inherit an earlier member's receipts or restart budget.
+        """
+        key = self.replica_key(replica)
+        self._forget_member_state(key)
+        self._states[key] = ReplicaRuntimeState.COLD_START
+        return key
+
+    def forget_member(self, replica) -> str:
+        """Drop every per-key lifecycle entry of a replica that left the supervised
+        pool (elastic scale in, after the graceful removal completed and the manager
+        removed it from the pool).
+
+        Called only for replicas already REMOVED: an intentional removal carries no
+        recovery state to keep, and a stale key would resurface if the supervisor
+        ever looked it up again. Fencing the weight-sync group generation is the
+        manager's call (``invalidate_group``).
+        """
+        key = self.replica_key(replica)
+        self._forget_member_state(key)
+        return key
+
+    def _forget_member_state(self, key: str) -> None:
+        """Drop all per-key lifecycle state of a replica key (registration / removal)."""
+        self._states.pop(key, None)
+        self._pending_drains.pop(key, None)
+        self._drain_params.pop(key, None)
+        self._drain_progress.pop(key, None)
+        self._drain_receipts.pop(key, None)
+        self._pending_promotions.pop(key, None)
+        self._budgets.pop(key, None)
+        self._failed_rounds.pop(key, None)
+        self._incarnations.pop(key, None)
+        self._recovering.discard(key)
 
     def _state_of(self, replica) -> ReplicaRuntimeState:
         return self._states.get(self._replica_key(replica), ReplicaRuntimeState.SERVING)

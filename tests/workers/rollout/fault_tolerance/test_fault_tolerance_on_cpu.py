@@ -1661,3 +1661,59 @@ def test_teardown_resource_release_is_fail_closed_only_on_a_live_node(replica, m
     with pytest.raises(ReplicaRestartError, match="placement-group release failed"):
         asyncio.run(replica.teardown())
     asyncio.run(replica.teardown(skip_node_local=True))  # best-effort on a lost node
+
+
+def test_register_member_admits_a_scaled_out_replica_as_cold_start():
+    """A replica joining after pool creation is a sync target (COLD_START) and not
+    routed until the promotion gate admits it; stale per-key state is dropped and
+    the changed syncable set re-fences the weight-sync group."""
+    supervisor, manager = _drain_supervisor()
+    original = _DrainReplica(0)
+    manager.replicas = [original]
+    assert supervisor.syncable_replicas() == [original]
+
+    added = _DrainReplica(1)
+    supervisor._states["1"] = ReplicaRuntimeState.DRAINING
+    supervisor._drain_receipts["1"] = ft_module.DrainReceipt(replica_key="1", outcome="drained")
+    supervisor._budgets["1"] = ft_module.RestartBudget(max_restarts=1)
+    manager.replicas.append(added)
+
+    key = supervisor.register_member(added)
+
+    assert key == "1"
+    assert supervisor.get_state("1") is ReplicaRuntimeState.COLD_START
+    assert supervisor.is_syncable(added) and not supervisor.is_serving(added)
+    assert "1" not in supervisor._drain_receipts and "1" not in supervisor._budgets
+    assert supervisor.get_membership().serving == ("0",)
+    assert supervisor.get_membership().rebuilding == ("1",)
+    assert supervisor.syncable_replicas() == [original, added]
+    assert manager._group_generation == 1
+
+
+def test_forget_member_drops_every_per_key_entry_of_a_scaled_in_replica():
+    supervisor, manager = _drain_supervisor()
+    replica = _DrainReplica(0)
+    manager.replicas = [replica]
+    supervisor._states["0"] = ReplicaRuntimeState.REMOVED
+    supervisor._drain_receipts["0"] = ft_module.DrainReceipt(replica_key="0", outcome="drained")
+    supervisor._drain_params["0"] = ft_module._DrainRequest()
+    supervisor._drain_progress["0"] = {"drained": True}
+    supervisor._pending_drains["0"] = ft_module._DrainRequest()
+    supervisor._pending_promotions["0"] = 3
+    supervisor._budgets["0"] = ft_module.RestartBudget(max_restarts=1)
+    supervisor._failed_rounds["0"] = 1
+    supervisor._incarnations["0"] = 2
+    supervisor._recovering.add("0")
+
+    assert supervisor.forget_member(replica) == "0"
+
+    assert "0" not in supervisor._states
+    assert "0" not in supervisor._drain_receipts
+    assert "0" not in supervisor._drain_params
+    assert "0" not in supervisor._drain_progress
+    assert "0" not in supervisor._pending_drains
+    assert "0" not in supervisor._pending_promotions
+    assert "0" not in supervisor._budgets
+    assert "0" not in supervisor._failed_rounds
+    assert "0" not in supervisor._incarnations
+    assert "0" not in supervisor._recovering

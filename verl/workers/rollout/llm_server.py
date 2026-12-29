@@ -933,6 +933,220 @@ class LLMServerManager:
             return MembershipView()
         return self.fault_supervisor.get_membership()
 
+    async def scale_out(self, n_replicas: int, *, node_ids: Optional[Iterable[str]] = None) -> int:
+        """Grow the supervised standalone pool by ``n_replicas`` replicas (elastic scale out).
+
+        Each new replica takes fresh consecutive ranks and owns its placement
+        groups, workers and server actors, launched the way the pool itself was.
+        The new replicas join the supervisor as COLD_START: they are weight-sync
+        targets, but stay out of the load balancer until a weight update has
+        installed the current version and the promotion gate verified them, so
+        no request is routed to an engine with stale weights. The weight-sync
+        group is fenced again on the membership change and the pool's metrics
+        targets are extended with the new servers.
+
+        Args:
+            n_replicas: Number of replicas to add; must be positive.
+            node_ids: Optional Ray node ids, one per new replica, pinning each
+                new replica to its node (e.g. spare nodes selected by a policy).
+                Defaults to letting Ray place the placement groups.
+
+        Returns:
+            The number of replicas added.
+
+        Raises:
+            NotImplementedError: ``rollout.fault_tolerance`` is not enabled.
+            ValueError: ``n_replicas`` is not positive, the standalone pool has
+                not been created, or ``node_ids`` does not name exactly one
+                distinct, non-empty node per replica.
+            Exception: Whatever a replica launch raises (including a pinned node
+                that is unknown, dead or lacks free devices). The replicas this
+                call launched are destroyed and their placement groups released;
+                the pool stays as it was.
+        """
+        if n_replicas <= 0:
+            raise ValueError(f"n_replicas must be positive, got {n_replicas}")
+        supervisor = self.fault_supervisor
+        if supervisor is None:
+            raise NotImplementedError("rollout.fault_tolerance is not enabled on this manager")
+        pinned = [str(node_id) for node_id in node_ids] if node_ids is not None else None
+        if pinned is not None:
+            if len(pinned) != n_replicas:
+                raise ValueError(
+                    f"node_ids must name one node per new replica: got {len(pinned)} node id(s) for "
+                    f"{n_replicas} replica(s)"
+                )
+            if any(not node_id for node_id in pinned):
+                raise ValueError("node_ids must not contain empty node ids")
+            if len(set(pinned)) != len(pinned):
+                raise ValueError(f"node_ids must be distinct: got {pinned}")
+
+        async with self._pool_lock:
+            pool = self._pools.get(self.STANDALONE_POOL)
+            if pool is None:
+                raise ValueError("The standalone pool does not exist; call init_standalone_pool() first.")
+            rollout_config = pool.rollout_config
+            self._check_metrics_config(rollout_config)
+            self._check_standalone_topology(rollout_config, self.rollout_config)
+            first_rank = max([self._next_replica_rank, *(ranks.stop for ranks in self._reserved_ranks.values())])
+            ranks = range(first_rank, first_rank + n_replicas)
+            taken_ranks = self._taken_ranks() & set(ranks)
+            if taken_ranks:
+                raise ValueError(f"Replica ranks {sorted(taken_ranks)} are already taken by another pool.")
+            replicas = [
+                self.rollout_replica_class(
+                    replica_rank=rank,
+                    config=rollout_config,
+                    model_config=self.model_config,
+                    gpus_per_node=rollout_config.n_gpus_per_node,
+                )
+                for rank in ranks
+            ]
+            # Distinct from the pool-name keys of init_standalone_pool/init_hybrid_pool:
+            # the pool exists, so a scale-out reservation never means "creation in progress".
+            reservation_key = f"{self.STANDALONE_POOL}@{first_rank}"
+            self._reserved_ranks[reservation_key] = ranks
+
+        committed = False
+        try:
+            for index, replica in enumerate(replicas):
+                await replica.prepare_standalone(node_id=pinned[index] if pinned is not None else None)
+            await self._launch_all([replica.launch_servers() for replica in replicas])
+            async with self._pool_lock:
+                self._commit_scaled_out(pool, replicas, ranks.stop)
+                committed = True
+                for replica in replicas:
+                    supervisor.register_member(replica)
+        except BaseException:
+            if committed:
+                async with self._pool_lock:
+                    removed_ids = {id(replica) for replica in replicas}
+                    pool.replicas = [replica for replica in pool.replicas if id(replica) not in removed_ids]
+                    for replica in replicas:
+                        supervisor.forget_member(replica)
+            self._kill_launched_actors(replicas, include_workers=True)
+            for replica in replicas:
+                replica.release_standalone_resources()
+            raise
+        finally:
+            self._reserved_ranks.pop(reservation_key, None)
+
+        self.invalidate_group()
+        self.refresh_pool_registry()
+        await self._register_pool_metrics(pool)
+        return n_replicas
+
+    async def scale_in(
+        self,
+        replica_keys: Optional[Iterable[str]] = None,
+        *,
+        n: Optional[int] = None,
+        deadline_s: Optional[float] = None,
+        operation_id: Optional[str] = None,
+        skip_node_local: bool = False,
+    ):
+        """Shrink the supervised standalone pool by gracefully removing replicas
+        (elastic scale in).
+
+        Replicas leave through the Level 2 four-step graceful removal
+        (:meth:`request_drain`): stopped from routing, in-flight requests drained
+        or bounded-aborted with a receipt, removed from the weight-sync set
+        (holding for an in-flight sync), verified teardown and placement-group
+        release. Only replicas whose final state is REMOVED leave the pool; a
+        replica whose removal was held, failed, deferred (pending), taken over by
+        the fault path (state_changed) or is DEAD stays in the pool fail-closed.
+        An intentional scale down never asks the control plane to recover the
+        machine.
+
+        At least one replica must remain able to serve or recover: the call is
+        refused when the removal would leave only REMOVED, DRAINING or DEAD
+        replicas in the pool. A caller's floor policy owns any higher minimum.
+
+        Args:
+            replica_keys: Replica keys (``f"{replica_rank}{name_suffix}"``) to remove.
+            n: Number of replicas to remove when ``replica_keys`` is not given:
+                the highest-ranked eligible replicas (SERVING or COLD_START)
+                are chosen, so lower ranks stay stable.
+            deadline_s: Optional drain budget override passed to the graceful removal.
+            operation_id: Optional operation id passed to the graceful removal.
+            skip_node_local: Passed to the graceful removal (for the passive
+                removal of a replica whose node is gone).
+
+        Returns:
+            One drain receipt per targeted replica, in target order.
+
+        Raises:
+            NotImplementedError: ``rollout.fault_tolerance`` is not enabled.
+            ValueError: Neither or both of ``replica_keys`` and ``n`` are given,
+                ``replica_keys`` is empty, ``n`` is not positive, the standalone
+                pool does not exist, fewer than ``n`` eligible replicas exist, or
+                the removal would leave no replica able to serve or recover.
+        """
+        supervisor = self.fault_supervisor
+        if supervisor is None:
+            raise NotImplementedError("rollout.fault_tolerance is not enabled on this manager")
+        if (replica_keys is None) == (n is None):
+            raise ValueError("scale_in takes exactly one of replica_keys or n")
+        pool = self._pools.get(self.STANDALONE_POOL)
+        if pool is None:
+            raise ValueError("The standalone pool does not exist; call init_standalone_pool() first.")
+        if replica_keys is not None:
+            selected = list(dict.fromkeys(str(key) for key in replica_keys))
+            if not selected:
+                raise ValueError("replica_keys must not be empty")
+        else:
+            if n <= 0:
+                raise ValueError(f"n must be positive, got {n}")
+            # is_syncable is SERVING or COLD_START: the states a drain can start from.
+            eligible = [replica for replica in pool.replicas if supervisor.is_syncable(replica)]
+            if len(eligible) < n:
+                raise ValueError(
+                    f"scale_in(n={n}) needs {n} removable replica(s) in SERVING or COLD_START, "
+                    f"but the pool has {len(eligible)}"
+                )
+            eligible.sort(key=lambda replica: replica.replica_rank, reverse=True)
+            selected = [supervisor.replica_key(replica) for replica in eligible[:n]]
+
+        from verl.workers.rollout.fault_tolerance import ReplicaRuntimeState
+
+        pool_keys = {supervisor.replica_key(replica): replica for replica in pool.replicas}
+        selected_keys = {key for key in selected if key in pool_keys}
+        staying = [
+            key
+            for key in pool_keys
+            if key not in selected_keys
+            and supervisor.get_state(key)
+            not in (ReplicaRuntimeState.REMOVED, ReplicaRuntimeState.DRAINING, ReplicaRuntimeState.DEAD)
+        ]
+        if not staying:
+            raise ValueError(
+                "scale_in would leave no replica able to serve or recover: at least one replica must stay "
+                "outside REMOVED/DRAINING/DEAD. A caller's floor policy owns min_replicas; this is the "
+                "basic guard against scaling the pool to zero live replicas."
+            )
+
+        receipts = await self.request_drain(
+            selected,
+            deadline_s=deadline_s,
+            operation_id=operation_id,
+            skip_node_local=skip_node_local,
+        )
+        removed_replicas = [
+            pool_keys[key]
+            for key in dict.fromkeys(receipt.replica_key for receipt in receipts)
+            if key in pool_keys and supervisor.get_state(key) is ReplicaRuntimeState.REMOVED
+        ]
+        if removed_replicas:
+            async with self._pool_lock:
+                removed_ids = {id(replica) for replica in removed_replicas}
+                pool.replicas = [replica for replica in pool.replicas if id(replica) not in removed_ids]
+                for replica in removed_replicas:
+                    supervisor.forget_member(replica)
+            self.invalidate_group()
+            self.refresh_pool_registry()
+            await self._register_pool_metrics(pool)
+        return receipts
+
     # ── pools: replica lifecycle ────────────────────────────────────────────
 
     @staticmethod
@@ -990,6 +1204,17 @@ class LLMServerManager:
         """
         self._register_pool(name, replicas, rollout_config)
         self._next_replica_rank = max(self._next_replica_rank, self._reserved_ranks[name].stop)
+
+    def _commit_scaled_out(self, pool: RolloutPool, replicas: list[RolloutReplica], next_rank: int) -> None:
+        """Append launched replicas to an existing pool without routing them.
+
+        The pool lock is held. Unlike :meth:`_commit_pool` this does not touch the
+        load balancer: under fault tolerance the supervisor is its only writer and
+        admits the new replicas (COLD_START) through
+        :meth:`ReplicaFaultSupervisor.register_member`.
+        """
+        pool.replicas.extend(replicas)
+        self._next_replica_rank = max(self._next_replica_rank, next_rank)
 
     @staticmethod
     def _check_metrics_config(rollout_config) -> None:

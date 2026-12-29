@@ -381,29 +381,44 @@ class _ReplicaStub:
         self.kwargs = kwargs
         rank = kwargs["replica_rank"]
         self.replica_rank = rank
-        self.server = SimpleNamespace(engine_of=rank)
+        self.server = SimpleNamespace(engine_of=rank, get_global_steps=SimpleNamespace(remote=self._get_global_steps))
         self.servers = [self.server]
         self.workers = [SimpleNamespace(worker_of=rank)]
         self.releases = 0
         self.calls: list[tuple] = []
         self.world_size = 1
+        self.server_node_id = None
+        self.global_steps = 0
+        self.prepared_node_id = None
+        self.teardown_error = None
         self.config = SimpleNamespace(free_cache_engine=False, external_kv_cache_invalidation="reset")
+
+    async def _get_global_steps(self):
+        return self.global_steps
 
     async def init_hybrid(self, worker_handles):
         self.workers = worker_handles  # training workers: the pool does not own them
         await self.launch_servers()
 
-    async def prepare_standalone(self):
-        pass
+    async def prepare_standalone(self, node_id=None):
+        self.prepared_node_id = node_id
 
     async def launch_servers(self):
         pass
 
-    async def abort_all_requests(self, reject_request=False):
+    async def check_health(self):
+        return None
+
+    async def abort_all_requests(self, reject_request=False, abort_only=False):
         self.calls.append(("abort", self.kwargs["replica_rank"], reject_request))
 
     async def drain_requests(self):
         self.calls.append(("drain", self.kwargs["replica_rank"]))
+
+    async def teardown(self, *, skip_node_local=False):
+        self.calls.append(("teardown", self.kwargs["replica_rank"], skip_node_local))
+        if self.teardown_error is not None:
+            raise self.teardown_error
 
     async def disconnect_kv_transfer_peers(self):
         self.calls.append(("disconnect", self.kwargs["replica_rank"]))
@@ -473,6 +488,9 @@ def in_process_manager(monkeypatch):
     manager.global_load_balancer = GlobalRequestLoadBalancer(servers={})
     manager._release_takes_request_id = "request_id" in manager.global_load_balancer.require_release_fields()
     manager.rollout_replica_class = _ReplicaStub
+    manager._group_generation = 0
+    manager._fatal_error = None
+    manager.fault_supervisor = None
     return manager
 
 
@@ -1363,3 +1381,476 @@ def test_pool_switches_are_refused_for_the_supervised_standalone_pool(in_process
         asyncio.run(getattr(manager, method)(manager.STANDALONE_POOL))
 
     assert manager.global_load_balancer.get_all_servers() == routed  # nothing was routed or unrouted
+
+
+# ── Level 3 elastic scaling (scale out / scale in) ──────────────────────────
+
+
+def _attach_supervisor(manager, **graceful):
+    """Mount a real supervisor on the in-process manager (no polling task started)."""
+    timeouts = {"drain_timeout_s": 5.0, "abort_timeout_s": 1.0, "sync_hold_timeout_s": 5.0}
+    timeouts.update(graceful)
+    config = SimpleNamespace(
+        graceful_removal=SimpleNamespace(**timeouts), probe_interval_s=3600.0, max_restarts=3
+    )
+    supervisor = ft_module.ReplicaFaultSupervisor(
+        manager=manager,
+        config=config,
+        rollout_config=manager.rollout_config,
+        model_config=manager.model_config,
+    )
+    manager.fault_supervisor = supervisor
+    return supervisor
+
+
+def _supervised_standalone_pool(manager, gpus_per_node=2, **graceful):
+    """Create the standalone pool and mount the real supervisor on the in-process manager."""
+    manager.rollout_config = SimpleNamespace(**dict(vars(manager.rollout_config), n_gpus_per_node=gpus_per_node))
+    asyncio.run(manager.init_standalone_pool())
+    return _attach_supervisor(manager, **graceful)
+
+
+def test_elastic_scaling_requires_fault_tolerance(in_process_manager):
+    manager = in_process_manager
+    with pytest.raises(NotImplementedError, match="fault_tolerance is not enabled"):
+        asyncio.run(manager.scale_out(1))
+    with pytest.raises(NotImplementedError, match="fault_tolerance is not enabled"):
+        asyncio.run(manager.scale_in(["0"]))
+    assert manager._pools == {}
+
+
+def test_scale_out_admits_new_replicas_as_cold_start_until_a_weight_sync_promotes_them(
+    in_process_manager, monkeypatch
+):
+    """A scaled-out replica is a weight-sync target from the start (COLD_START) but
+    stays out of the load balancer until the sync installs the version and the
+    promotion gate verifies it; the membership change fences the sync group."""
+    killed = []
+    monkeypatch.setattr(llm_server.ray, "kill", killed.append)
+    manager = in_process_manager
+    supervisor = _supervised_standalone_pool(manager)
+    metrics_calls = []
+
+    async def record_metrics(pool):
+        metrics_calls.append([replica.replica_rank for replica in pool.replicas])
+
+    monkeypatch.setattr(manager, "_register_pool_metrics", record_metrics)
+    pool = manager._pools[manager.STANDALONE_POOL]
+
+    async def scenario():
+        assert manager.global_load_balancer.get_all_servers() == ["addr-0", "addr-1"]
+        assert await manager.scale_out(1) == 1
+        assert [replica.replica_rank for replica in pool.replicas] == [0, 1, 2]
+        assert manager._next_replica_rank == 3
+        assert manager._reserved_ranks == {}
+        new_replica = pool.replicas[2]
+        assert supervisor.get_state("2") is ft_module.ReplicaRuntimeState.COLD_START
+        assert supervisor.is_syncable(new_replica) and not supervisor.is_serving(new_replica)
+        assert supervisor.get_membership().serving == ("0", "1")
+        assert supervisor.get_membership().rebuilding == ("2",)
+        assert supervisor.syncable_replicas() == pool.replicas
+        assert manager.global_load_balancer.get_all_servers() == ["addr-0", "addr-1"]
+        assert pool.server_addresses == ["addr-0", "addr-1"]
+        assert manager._group_generation >= 1
+        assert metrics_calls == [[0, 1, 2]]
+        assert killed == []
+
+        new_replica.global_steps = 7
+        await supervisor.weight_sync_succeeded(7)
+        assert supervisor.get_state("2") is ft_module.ReplicaRuntimeState.SERVING
+        assert "addr-2" in manager.global_load_balancer.get_all_servers()
+        assert pool.server_addresses == ["addr-0", "addr-1", "addr-2"]
+        assert metrics_calls[-1] == [0, 1, 2]
+
+    asyncio.run(scenario())
+
+
+def test_failed_scale_out_rolls_back_replicas_resources_and_reservation(in_process_manager, monkeypatch):
+    """A launch failure destroys the replicas this call created, releases their
+    placement groups, gives up the rank reservation and leaves the pool as it was."""
+    killed = []
+    monkeypatch.setattr(llm_server.ray, "kill", killed.append)
+    manager = in_process_manager
+    supervisor = _supervised_standalone_pool(manager)
+    created = []
+
+    class _FailingLaunch(_ReplicaStub):
+        async def launch_servers(self):
+            raise RuntimeError("engine failed to start")
+
+    def make_replica(**kwargs):
+        replica = _FailingLaunch(**kwargs)
+        created.append(replica)
+        return replica
+
+    manager.rollout_replica_class = make_replica
+    pool = manager._pools[manager.STANDALONE_POOL]
+
+    with pytest.raises(RuntimeError, match="engine failed to start"):
+        asyncio.run(manager.scale_out(1))
+
+    assert [replica.replica_rank for replica in created] == [2]
+    assert [replica.releases for replica in created] == [1]
+    assert sorted(handle.engine_of for handle in killed if hasattr(handle, "engine_of")) == [2]
+    assert sorted(handle.worker_of for handle in killed if hasattr(handle, "worker_of")) == [2]
+    assert [replica.replica_rank for replica in pool.replicas] == [0, 1]
+    assert manager._next_replica_rank == 2
+    assert manager._reserved_ranks == {}
+    assert "2" not in supervisor._states
+    assert manager._group_generation == 0
+    assert manager.global_load_balancer.get_all_servers() == ["addr-0", "addr-1"]
+
+
+def test_concurrent_scale_out_calls_reserve_distinct_ranks(in_process_manager, monkeypatch):
+    """Two scale-outs that overlap while their replicas launch take disjoint ranks: the
+    rank reservation is made under the pool lock before the first launch waits."""
+    monkeypatch.setattr(llm_server.ray, "kill", lambda actor: None)
+    manager = in_process_manager
+    _supervised_standalone_pool(manager)
+    first_preparing, second_preparing, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    seen = []
+
+    class _SlowPrepare(_ReplicaStub):
+        async def prepare_standalone(self, node_id=None):
+            seen.append(self.replica_rank)
+            (first_preparing if len(seen) == 1 else second_preparing).set()
+            await release.wait()
+
+    manager.rollout_replica_class = _SlowPrepare
+    pool = manager._pools[manager.STANDALONE_POOL]
+
+    async def scenario():
+        first = asyncio.create_task(manager.scale_out(1))
+        await first_preparing.wait()
+        assert manager._reserved_ranks == {"standalone@2": range(2, 3)}
+        second = asyncio.create_task(manager.scale_out(1))
+        await second_preparing.wait()
+        assert manager._reserved_ranks == {"standalone@2": range(2, 3), "standalone@3": range(3, 4)}
+        release.set()
+        assert await asyncio.gather(first, second) == [1, 1]
+
+    asyncio.run(scenario())
+    assert sorted(seen) == [2, 3]
+    assert sorted(replica.replica_rank for replica in pool.replicas) == [0, 1, 2, 3]
+    assert manager._next_replica_rank == 4
+    assert manager._reserved_ranks == {}
+
+
+def test_scale_out_validates_node_ids_before_launching(in_process_manager):
+    manager = in_process_manager
+    _supervised_standalone_pool(manager)
+    created = []
+    manager.rollout_replica_class = lambda **kwargs: created.append(kwargs)
+
+    cases = [
+        (0, None, "must be positive"),
+        (2, ["node-a"], "one node per new replica"),
+        (2, ["node-a", "node-a"], "must be distinct"),
+        (1, [""], "empty node ids"),
+    ]
+    for n_replicas, node_ids, match in cases:
+        with pytest.raises(ValueError, match=match):
+            asyncio.run(manager.scale_out(n_replicas, node_ids=node_ids))
+    assert created == []
+
+
+def test_scale_out_pins_each_new_replica_to_its_node(in_process_manager, monkeypatch):
+    monkeypatch.setattr(llm_server.ray, "kill", lambda actor: None)
+    manager = in_process_manager
+    _supervised_standalone_pool(manager)
+    prepared = []
+
+    class _PinnedStub(_ReplicaStub):
+        async def prepare_standalone(self, node_id=None):
+            self.prepared_node_id = node_id
+            prepared.append((self.replica_rank, node_id))
+
+    manager.rollout_replica_class = _PinnedStub
+    asyncio.run(manager.scale_out(2, node_ids=["node-a", "node-b"]))
+    assert prepared == [(2, "node-a"), (3, "node-b")]
+    assert [replica.replica_rank for replica in manager._pools[manager.STANDALONE_POOL].replicas] == [0, 1, 2, 3]
+
+
+def test_prepare_standalone_pins_a_single_node_replica_when_given_a_node_id(monkeypatch):
+    """Node pinning resolves the Ray node id to its manager IP before the pool is
+    created and passes it into the ResourcePoolManager; a caller-supplied pool and a
+    multi-node replica refuse pinning before requesting anything."""
+    resolved = []
+    pool_manager_kwargs = []
+
+    class _Replica(RolloutReplica):
+        async def launch_servers(self):
+            pass
+
+        def get_ray_class_with_init_args(self):
+            return None
+
+    class _PoolManager:
+        def __init__(self, **kwargs):
+            pool_manager_kwargs.append(kwargs)
+            self.resource_pool_dict = {}
+
+        def create_resource_pool(self):
+            self.resource_pool_dict["rollout_pool_0"] = SimpleNamespace(pgs=["created-pg"])
+
+    monkeypatch.setattr(replica_module, "ResourcePoolManager", _PoolManager)
+    monkeypatch.setattr(replica_module, "RayWorkerGroup", lambda **kwargs: SimpleNamespace(workers=["worker-0"]))
+
+    def resolve(node_id, needed):
+        resolved.append((node_id, needed))
+        return "10.0.0.2"
+
+    monkeypatch.setattr(replica_module, "_pinned_node_manager_address", resolve)
+
+    async def master():
+        return ("master", 29500)
+
+    monkeypatch.setattr(
+        replica_module,
+        "get_master_addr_port",
+        SimpleNamespace(options=lambda **options: SimpleNamespace(remote=master)),
+    )
+    monkeypatch.setattr(
+        replica_module,
+        "get_platform",
+        lambda: SimpleNamespace(supports_colocated_worker_groups=lambda: False),
+    )
+    monkeypatch.setattr(replica_module, "get_device_name", lambda: "cpu")
+
+    replica = _Replica.__new__(_Replica)
+    replica.is_reward_model = False
+    replica.is_teacher_model = False
+    replica.replica_rank = 0
+    replica.name_suffix = ""
+    replica.gpus_per_replica_node = 8
+    replica.nnodes = 1
+    replica._owns_standalone_resource_pool = False
+
+    asyncio.run(replica.prepare_standalone(node_id="node-a"))
+    assert resolved == [("node-a", 8)]
+    assert pool_manager_kwargs[-1]["node_ip"] == "10.0.0.2"
+
+    with pytest.raises(ValueError, match="caller-supplied pool"):
+        asyncio.run(replica.prepare_standalone(SimpleNamespace(pgs=["caller-pg"]), node_id="node-a"))
+
+    replica.nnodes = 2
+    with pytest.raises(ValueError, match="single-node replica"):
+        asyncio.run(replica.prepare_standalone(node_id="node-a"))
+    assert len(resolved) == 1
+
+
+def test_pinned_node_lookup_rejects_unknown_dead_or_full_nodes(monkeypatch):
+    nodes = [
+        {"NodeID": "node-a", "NodeManagerAddress": "10.0.0.2", "Alive": True},
+        {"NodeID": "node-b", "NodeManagerAddress": "10.0.0.3", "Alive": False},
+        {"NodeID": "node-c", "NodeManagerAddress": "10.0.0.4", "Alive": True},
+    ]
+    free = {"node-a": {"GPU": 8}, "node-b": {"GPU": 8}, "node-c": {"GPU": 1}}
+    monkeypatch.setattr(replica_module.ray, "nodes", lambda: nodes)
+    monkeypatch.setattr(
+        replica_module.ray._private.state, "available_resources_per_node", lambda: dict(free), raising=False
+    )
+    monkeypatch.setattr(replica_module, "get_platform", lambda: SimpleNamespace(ray_resource_name=lambda: "GPU"))
+
+    assert replica_module._pinned_node_manager_address("node-a", 8) == "10.0.0.2"
+    with pytest.raises(ValueError, match="no such node"):
+        replica_module._pinned_node_manager_address("node-missing", 1)
+    with pytest.raises(ValueError, match="not alive"):
+        replica_module._pinned_node_manager_address("node-b", 1)
+    with pytest.raises(ValueError, match="free GPU"):
+        replica_module._pinned_node_manager_address("node-c", 2)
+
+
+def test_ray_resource_pool_pins_bundles_with_the_node_resource(monkeypatch):
+    from verl.single_controller.ray import base as ray_base_module
+
+    captured = []
+
+    def fake_placement_group(bundles, strategy, name, lifetime):
+        captured.append(bundles)
+        return SimpleNamespace()
+
+    platform = SimpleNamespace(
+        device_name="npu",
+        ray_resource_name=lambda: "NPU",
+        supports_colocated_worker_groups=lambda: True,
+    )
+    monkeypatch.setattr(ray_base_module, "get_platform", lambda: platform)
+    monkeypatch.setattr(ray_base_module, "placement_group", fake_placement_group)
+
+    pool = ray_base_module.RayResourcePool(
+        process_on_nodes=[2], use_gpu=True, name_prefix="pinned", node_ip="10.0.0.2"
+    )
+    pool.request_placement_groups(strategy="PACK", device_name="npu")
+
+    expected_bundle = {"CPU": 10, "NPU": 1, "node:10.0.0.2": 0.001}
+    assert captured == [[expected_bundle, expected_bundle]]
+
+
+def test_scale_in_gracefully_removes_a_replica_from_pool_and_supervisor(in_process_manager, monkeypatch):
+    monkeypatch.setattr(llm_server.ray, "kill", lambda actor: None)
+    manager = in_process_manager
+    supervisor = _supervised_standalone_pool(manager)
+    pool = manager._pools[manager.STANDALONE_POOL]
+    removed_replica = pool.replicas[1]
+    metrics_calls = []
+
+    async def record_metrics(pool):
+        metrics_calls.append([replica.replica_rank for replica in pool.replicas])
+
+    monkeypatch.setattr(manager, "_register_pool_metrics", record_metrics)
+
+    async def scenario():
+        receipts = await manager.scale_in(["1"], operation_id="op-1")
+        assert [(receipt.replica_key, receipt.outcome) for receipt in receipts] == [("1", "drained")]
+        assert receipts[0].state is ft_module.ReplicaRuntimeState.REMOVED
+        assert ("drain", 1) in removed_replica.calls
+        assert ("teardown", 1, False) in removed_replica.calls
+        assert [replica.replica_rank for replica in pool.replicas] == [0]
+        assert manager.global_load_balancer.get_all_servers() == ["addr-0"]
+        assert pool.server_addresses == ["addr-0"]
+        assert "1" not in supervisor._states
+        assert not supervisor._drain_receipts and not supervisor._drain_params and not supervisor._drain_progress
+        assert manager._group_generation == 1
+        assert metrics_calls == [[0]]
+        assert manager._reserved_ranks == {}
+
+        # The removed replica is gone: a repeated key reports not_found and changes nothing.
+        (again,) = await manager.scale_in(["1"])
+        assert again.outcome == "not_found"
+        assert [replica.replica_rank for replica in pool.replicas] == [0]
+
+    asyncio.run(scenario())
+
+
+def test_scale_in_refuses_to_remove_every_live_replica(in_process_manager):
+    manager = in_process_manager
+    supervisor = _supervised_standalone_pool(manager)
+    pool = manager._pools[manager.STANDALONE_POOL]
+
+    with pytest.raises(ValueError, match="no replica able to serve or recover"):
+        asyncio.run(manager.scale_in(["0", "1"]))
+    with pytest.raises(ValueError, match="no replica able to serve or recover"):
+        asyncio.run(manager.scale_in(n=2))
+    assert [replica.replica_rank for replica in pool.replicas] == [0, 1]
+    assert all(("drain", rank) not in replica.calls for replica in pool.replicas for rank in (0, 1))
+    assert supervisor._states == {}
+
+    # A DEAD neighbour is not staying capacity either; removing it yields a dead receipt
+    # and leaves it in the pool fail-closed.
+    supervisor._states["1"] = ft_module.ReplicaRuntimeState.DEAD
+    with pytest.raises(ValueError, match="no replica able to serve or recover"):
+        asyncio.run(manager.scale_in(["0"]))
+    (dead_receipt,) = asyncio.run(manager.scale_in(["1"]))
+    assert (dead_receipt.outcome, dead_receipt.state) == ("dead", ft_module.ReplicaRuntimeState.DEAD)
+    assert [replica.replica_rank for replica in pool.replicas] == [0, 1]
+    assert supervisor.get_state("1") is ft_module.ReplicaRuntimeState.DEAD
+
+
+def test_scale_in_argument_validation(in_process_manager):
+    manager = in_process_manager
+    _supervised_standalone_pool(manager)
+    with pytest.raises(ValueError, match="exactly one"):
+        asyncio.run(manager.scale_in())
+    with pytest.raises(ValueError, match="exactly one"):
+        asyncio.run(manager.scale_in(["0"], n=1))
+    with pytest.raises(ValueError, match="must not be empty"):
+        asyncio.run(manager.scale_in([]))
+    with pytest.raises(ValueError, match="must be positive"):
+        asyncio.run(manager.scale_in(n=0))
+    with pytest.raises(ValueError, match="needs 3 removable"):
+        asyncio.run(manager.scale_in(n=3))
+    del manager._pools[manager.STANDALONE_POOL]
+    with pytest.raises(ValueError, match="standalone pool does not exist"):
+        asyncio.run(manager.scale_in(["0"]))
+
+
+def test_scale_in_n_picks_the_highest_ranked_eligible_replicas(in_process_manager, monkeypatch):
+    monkeypatch.setattr(llm_server.ray, "kill", lambda actor: None)
+    manager = in_process_manager
+    supervisor = _supervised_standalone_pool(manager, gpus_per_node=3)
+    pool = manager._pools[manager.STANDALONE_POOL]
+    supervisor._states["2"] = ft_module.ReplicaRuntimeState.ISOLATED
+    supervisor._remove_from_load_balancer(pool.replicas[2])
+
+    receipts = asyncio.run(manager.scale_in(n=1))
+
+    assert [(receipt.replica_key, receipt.outcome) for receipt in receipts] == [("1", "drained")]
+    assert [replica.replica_rank for replica in pool.replicas] == [0, 2]
+    assert "1" not in supervisor._states
+    assert supervisor.get_state("2") is ft_module.ReplicaRuntimeState.ISOLATED
+    assert manager.global_load_balancer.get_all_servers() == ["addr-0"]
+
+
+def test_a_held_scale_in_keeps_the_replica_in_the_pool_until_resumed(in_process_manager, monkeypatch):
+    monkeypatch.setattr(llm_server.ray, "kill", lambda actor: None)
+    manager = in_process_manager
+    supervisor = _supervised_standalone_pool(manager, sync_hold_timeout_s=0.02)
+    pool = manager._pools[manager.STANDALONE_POOL]
+    supervisor._sync_in_flight = True
+    supervisor._sync_idle.clear()
+
+    async def scenario():
+        (held,) = await manager.scale_in(["1"], operation_id="op-held")
+        assert (held.outcome, held.held) == ("held", True)
+        assert held.state is ft_module.ReplicaRuntimeState.DRAINING
+        assert [replica.replica_rank for replica in pool.replicas] == [0, 1]
+        assert supervisor.get_state("1") is ft_module.ReplicaRuntimeState.DRAINING
+        assert "1" in supervisor._drain_params
+
+        await supervisor.weight_sync_succeeded()
+        (resumed,) = await manager.scale_in(["1"])
+        assert (resumed.outcome, resumed.state) == ("drained", ft_module.ReplicaRuntimeState.REMOVED)
+        assert [replica.replica_rank for replica in pool.replicas] == [0]
+        assert "1" not in supervisor._states
+
+    asyncio.run(scenario())
+
+
+def test_a_failed_teardown_keeps_the_replica_in_the_pool(in_process_manager, monkeypatch):
+    monkeypatch.setattr(llm_server.ray, "kill", lambda actor: None)
+    manager = in_process_manager
+    supervisor = _supervised_standalone_pool(manager)
+    pool = manager._pools[manager.STANDALONE_POOL]
+    replica = pool.replicas[1]
+    replica.teardown_error = RuntimeError("process witness failed")
+
+    async def scenario():
+        (failed,) = await manager.scale_in(["1"])
+        assert (failed.outcome, failed.state) == ("failed", ft_module.ReplicaRuntimeState.DRAINING)
+        assert "process witness failed" in failed.error
+        assert [replica.replica_rank for replica in pool.replicas] == [0, 1]
+        assert supervisor.get_state("1") is ft_module.ReplicaRuntimeState.DRAINING
+        assert supervisor.is_draining(replica)
+        # LB already fenced the replica; the pool registry follows the supervisor states.
+        assert "addr-1" not in manager.global_load_balancer.get_all_servers()
+        # The DRAINING replica is not counted as staying capacity: n=1 would have to take
+        # the only serving replica, which the floor guard refuses.
+        with pytest.raises(ValueError, match="no replica able to serve or recover"):
+            await manager.scale_in(n=1)
+
+        replica.teardown_error = None
+        (retried,) = await manager.scale_in(["1"])
+        assert (retried.outcome, retried.state) == ("drained", ft_module.ReplicaRuntimeState.REMOVED)
+        assert [replica.replica_rank for replica in pool.replicas] == [0]
+
+    asyncio.run(scenario())
+
+
+def test_pool_checkpoint_manager_add_and_remove_are_noops_on_a_rollout_pool():
+    """A checkpoint engine manager on a rollout pool keeps no replica list of its own:
+    the pool collects live weight-transfer targets on every update, so add/remove are
+    no-ops instead of failing an elastic-scale path."""
+    from verl.checkpoint_engine.base import CheckpointEngineManager
+
+    class _RolloutPool:
+        async def weight_transfer_targets(self):
+            return None
+
+    manager = CheckpointEngineManager.__new__(CheckpointEngineManager)
+    manager._rollout = _RolloutPool()
+    manager.replicas = ["owned"]
+
+    manager.add_replicas(["extra"])
+    manager.remove_replicas(["owned"])
+    assert manager.replicas == ["owned"]

@@ -114,6 +114,7 @@ class RayResourcePool(ResourcePool):
         max_colocate_count: int = 10,
         detached=False,
         accelerator_type: Optional[str] = None,
+        node_ip: Optional[str] = None,
     ) -> None:
         # TPU claims a chip exclusively per process, so colocating more than one
         # WorkerGroup builds a placement group that can never be satisfied.
@@ -126,6 +127,10 @@ class RayResourcePool(ResourcePool):
         self.pgs = None
         self.detached = detached
         self.accelerator_type = accelerator_type
+        self.node_ip = node_ip
+        """When set, every bundle of this pool is pinned to the node whose
+        ``NodeManagerAddress`` it is, via Ray's per-node ``node:<ip>`` resource.
+        Used by elastic scale-out to place a replica on a caller-chosen (spare) node."""
 
     def request_placement_groups(self, strategy="STRICT_PACK", name=None, device_name="cuda"):
         """Create the placement groups of this pool without waiting for them.
@@ -153,6 +158,10 @@ class RayResourcePool(ResourcePool):
                 self.accelerator_type = current_platform.auto_assign_accelerator_type(self.name_prefix, None)
             if self.accelerator_type is not None:
                 bundle[self.accelerator_type] = 1e-4
+        if self.node_ip is not None:
+            # Ray schedules a placement group on any node with free devices; the
+            # node:<ip> resource exists on exactly one node and pins every bundle to it.
+            bundle[f"node:{self.node_ip}"] = 0.001
         pg_scheme = [[bundle.copy() for _ in range(process_count)] for process_count in self._store]
 
         lifetime = "detached" if self.detached else None
@@ -202,6 +211,8 @@ class ResourcePoolManager:
     mapping: dict[int, str]
     max_colocate_count: int = 3
     resource_pool_dict: dict[str, RayResourcePool] = field(default_factory=dict)
+    node_ip: Optional[str] = None
+    """Pin every pool this manager creates to one node (see ``RayResourcePool.node_ip``)."""
 
     def __post_init__(self):
         # Mirror the cap in RayResourcePool so the bundle CPU count matches what it creates.
@@ -226,6 +237,7 @@ class ResourcePoolManager:
                 use_gpu=True,
                 max_colocate_count=self.max_colocate_count,
                 name_prefix=resource_pool_name,
+                node_ip=self.node_ip,
             )
             self.resource_pool_dict[resource_pool_name] = resource_pool
 
