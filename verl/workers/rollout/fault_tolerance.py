@@ -46,7 +46,8 @@ import math
 import os
 import sys
 import time
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Optional
 
@@ -55,6 +56,7 @@ import ray
 from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
 from verl.model_merger.output_validation import validate_hf_model_output
+from verl.workers.rollout.infra_control_plane import InfraControlPlane, NoOpInfraControlPlane
 
 logger = logging.getLogger(__name__)
 
@@ -88,6 +90,10 @@ _PROCESS_DEATH_CONFIRM_WINDOW_S = 30.0
 # round for exactly that removal.
 _CONVICTION_ROUNDS = 2
 _AUTHORITATIVE_DEATH_CLASSES = frozenset({"ActorGCSDead", "EngineDeadError"})
+
+# Maximum age of a NodeView for its entries to still count as node-level evidence. The view
+# is refreshed once per detection round; a view older than this is unknown, never "dead".
+_NODE_VIEW_TTL_S = 30.0
 
 # Bound for the generation-readiness probe (probe_generation): vLLM's default for its
 # ``/health_generate``. The engine core answers between two of its scheduler steps, so a
@@ -207,6 +213,182 @@ class FaultEvidence:
 
     error_class: str
     """Normalized failure class, e.g. "EngineDeadError" | "ActorDiedError" | "check_health_failed"."""
+
+    node_id: Optional[str] = None
+    """Ray node id of the replica the evidence is about (``replica.server_node_id``), when known.
+    The round groups evidence by it to tell a node-level fault from a process-level one."""
+
+
+# ── Node-level fault classification ───────────────────────────────────────────
+
+
+class NodeFaultState(str, Enum):
+    """What the supervisor currently knows about one node hosting rollout replicas.
+
+    HEALTHY: no node-level evidence.
+    SUSPECTED: a soft signal (a single replica convicted while the node view is unknown):
+        the process-level path still owns the replica; node-level escalation follows if that
+        rebuild fails.
+    DEAD: authoritative node-level evidence (the GCS node table says the node is not alive,
+        or every supervised replica on the node was convicted in the same round): in-place
+        rebuilds on this node cannot help; node-level removal/relocation owns its replicas.
+    DRAINING: planned removal of a still-healthy node (a platform DRAIN event): its replicas
+        are drained in order rather than waiting for a failure.
+    """
+
+    HEALTHY = "healthy"
+    SUSPECTED = "suspected"
+    DEAD = "dead"
+    DRAINING = "draining"
+
+
+def _record_alive(record: Mapping[str, Any]) -> Optional[bool]:
+    """Liveness out of a ``ray.nodes()`` entry (``Alive``) or a state-API node entry (``state``)."""
+    alive = record.get("Alive")
+    if alive is not None:
+        return bool(alive)
+    state = record.get("state", record.get("State"))
+    if state is None:
+        return None
+    return str(state).upper() == "ALIVE"
+
+
+@dataclass(frozen=True)
+class NodeView:
+    """The Ray GCS node table as the supervisor last read it.
+
+    The GCS node table is the whole-node-death outlet of the design (the Ray node death
+    notification of the FT design spec): an entry that says a node is not alive is
+    authoritative. A node missing from the table, or an expired view, is *unknown* (``None``),
+    never dead: a partial or failed query must not convict healthy replicas.
+    """
+
+    refreshed_at: float
+    alive: dict[str, bool] = field(default_factory=dict)
+    ttl_s: float = _NODE_VIEW_TTL_S
+
+    @classmethod
+    def from_ray_records(
+        cls, records: Optional[list[Mapping[str, Any]]], *, now: Optional[float] = None
+    ) -> Optional["NodeView"]:
+        """Build a view from ``ray.nodes()`` / state-API node records; ``None`` records stay unknown."""
+        if records is None:
+            return None
+        alive: dict[str, bool] = {}
+        for record in records:
+            node_id = record.get("NodeID") or record.get("node_id")
+            value = _record_alive(record)
+            if node_id and value is not None:
+                alive[str(node_id)] = value
+        return cls(refreshed_at=time.monotonic() if now is None else now, alive=alive)
+
+    def is_alive(self, node_id: Optional[str], *, now: Optional[float] = None) -> Optional[bool]:
+        """``True``/``False`` from the GCS table; ``None`` when the node is absent or the view expired."""
+        if not node_id:
+            return None
+        now = time.monotonic() if now is None else now
+        if now - self.refreshed_at > self.ttl_s:
+            return None
+        return self.alive.get(node_id)
+
+
+def _query_ray_node_records() -> Optional[list[dict]]:
+    """One read of the GCS node table (``ray.nodes()``): the node-death authority.
+
+    Returns ``None`` when the query itself failed or Ray is not initialized here (CPU tests
+    without a cluster): an unavailable view is unknown, never "every node dead".
+    """
+    if not ray.is_initialized():
+        return None
+    try:
+        return list(ray.nodes())
+    except Exception:
+        logger.warning(
+            "Ray node-table query failed; node-level evidence falls back to convicted replicas", exc_info=True
+        )
+        return None
+
+
+@dataclass(frozen=True)
+class NodeFaultVerdict:
+    """One node this detection round classifies above HEALTHY."""
+
+    node_id: str
+    severity: NodeFaultState
+    reason: str
+    """Why: "ray_node_dead" | "all_replicas_convicted" | "single_replica_node_unconfirmed"."""
+    replicas: tuple[str, ...]
+    """Every supervised replica key on the node (sorted): a node-level verdict affects the whole
+    node, whether or not each replica's probe convicted it in this round."""
+
+
+@dataclass
+class NodeFaultRecord:
+    """Persisted node fault state: what the supervisor knows, why, and since when.
+
+    The timestamps let later node-level work (the cooldown before escalating a SUSPECTED
+    node, or telling a recovered node from the one that failed) read the state without a
+    second map.
+    """
+
+    state: NodeFaultState = NodeFaultState.HEALTHY
+    reason: str = ""
+    since: float = field(default_factory=time.monotonic)
+    updated_at: float = field(default_factory=time.monotonic)
+
+
+def classify_node_faults(
+    confirmed: Mapping[str, FaultEvidence],
+    node_ids_by_replica: Mapping[str, Optional[str]],
+    *,
+    node_view: Optional[NodeView] = None,
+) -> list[NodeFaultVerdict]:
+    """Classify one round's convicted replicas into node-level verdicts.
+
+    ``confirmed`` maps each replica key convicted this round to its evidence; the
+    single-replica conviction rules of the polling round apply unchanged (a proven death
+    convicts on its first round, any other failure on its second consecutive round).
+    ``node_ids_by_replica`` names the node of every supervised replica, so a node is called
+    dead by aggregation only when *all* of its replicas were convicted in the same round —
+    one failing engine on a healthy node stays a process-level fault.
+
+    Rules, in order (every node hosting a supervised replica is checked):
+    - The GCS node view says the node is not alive: DEAD, whatever else was probed (the GCS
+      record can flip before the actor-state query catches up, so a replica whose probe
+      still passed is named in the verdict as well).
+    - The view does not say the node is alive and every supervised replica on the node was
+      convicted this round: DEAD with two or more replicas on the node; SUSPECTED with
+      exactly one (the process-level rebuild gets its try first, escalation follows if it
+      fails).
+    - Everything else stays process-level: no verdict.
+    """
+    replicas_by_node: dict[str, set[str]] = {}
+    for key, node_id in node_ids_by_replica.items():
+        if node_id:
+            replicas_by_node.setdefault(node_id, set()).add(key)
+    convicted_by_node: dict[str, set[str]] = {}
+    for key, evidence in confirmed.items():
+        node_id = evidence.node_id or node_ids_by_replica.get(key)
+        if node_id:
+            replicas_by_node.setdefault(node_id, set()).add(key)
+            convicted_by_node.setdefault(node_id, set()).add(key)
+    verdicts: list[NodeFaultVerdict] = []
+    for node_id in sorted(replicas_by_node):
+        node_replicas = tuple(sorted(replicas_by_node[node_id]))
+        convicted = convicted_by_node.get(node_id, set())
+        view_alive = node_view.is_alive(node_id) if node_view is not None else None
+        if view_alive is False:
+            verdicts.append(NodeFaultVerdict(node_id, NodeFaultState.DEAD, "ray_node_dead", node_replicas))
+        elif convicted and view_alive is not True and convicted >= set(node_replicas):
+            if len(node_replicas) >= 2:
+                verdicts.append(NodeFaultVerdict(node_id, NodeFaultState.DEAD, "all_replicas_convicted", node_replicas))
+            else:
+                verdicts.append(
+                    NodeFaultVerdict(
+                        node_id, NodeFaultState.SUSPECTED, "single_replica_node_unconfirmed", node_replicas
+                    )
+                )
+    return verdicts
 
 
 # ── Recovery budgets ──────────────────────────────────────────────────────────
@@ -609,6 +791,7 @@ class ReplicaFaultSupervisor:
         model_config: Any = None,
         *,
         hybrid: bool = False,
+        control_plane: Optional[InfraControlPlane] = None,
     ):
         self._ensure_logger_handler()
         self._manager = manager
@@ -616,7 +799,12 @@ class ReplicaFaultSupervisor:
         self._rollout_config = rollout_config
         self._model_config = model_config
         self._hybrid = hybrid
+        self._control_plane = control_plane if control_plane is not None else NoOpInfraControlPlane()
         self._states: dict[str, ReplicaRuntimeState] = {}
+        self._node_view: Optional[NodeView] = None
+        """GCS node table read in the current detection round (None when the query failed)."""
+        self._node_records: dict[str, NodeFaultRecord] = {}
+        """Node-level fault state by node id, persisted across rounds (see NodeFaultRecord)."""
         self._budgets: dict[str, RestartBudget] = {}
         self._failed_rounds: dict[str, int] = {}
         self._recovering: set[str] = set()
@@ -681,9 +869,16 @@ class ReplicaFaultSupervisor:
     # ── detection ─────────────────────────────────────────────────────────────
 
     async def detect_faults(self, *, proven_deaths_only: bool = False) -> None:
-        """One polling round: probe every registered replica concurrently and
-        reconcile runtime states. Never raises: a broken detection channel
-        must not break the sync or the actor.
+        """One polling round: probe every registered replica concurrently, classify the
+        round's convictions at node level, and reconcile runtime states. Never raises: a
+        broken detection channel must not break the sync or the actor.
+
+        The GCS node table is read once per round (the node-death authority of the design):
+        a node whose entry is not alive, or whose every supervised replica was convicted in
+        this round while the view is not available, yields a node-level verdict recorded in
+        ``_node_records`` (see :func:`classify_node_faults`). Node-level removal and
+        relocation consume those verdicts; the per-replica recovery path of this milestone
+        still runs for each conviction.
 
         A round with ``proven_deaths_only`` runs outside the polling cadence
         (the update-weights entry): it convicts a proven death at once and
@@ -691,45 +886,113 @@ class ReplicaFaultSupervisor:
         seeing one failure never pass for the two polling rounds a conviction
         needs."""
         replicas = self._replicas()
-        await asyncio.gather(
+        self._node_view = await self._refresh_node_view()
+        confirmed = await asyncio.gather(
             *(self._probe_and_classify(replica, self._replica_key(replica), proven_deaths_only) for replica in replicas)
         )
+        convictions = [item for item in confirmed if item is not None]
+        node_ids = {self._replica_key(replica): getattr(replica, "server_node_id", None) for replica in replicas}
+        verdicts = classify_node_faults(
+            {key: evidence for _, key, evidence in convictions}, node_ids, node_view=self._node_view
+        )
+        for verdict in verdicts:
+            self._record_node_verdict(verdict)
+        self._reconcile_suspected_nodes(verdicts)
+        for replica, key, evidence in convictions:
+            self._on_confirmed(replica, key, evidence)
+
+    async def _refresh_node_view(self) -> Optional[NodeView]:
+        """Read the GCS node table once for this detection round.
+
+        A failed read leaves the view unknown (``None``): node classification then falls
+        back to the replicas convicted in the round, never to an assumed dead node."""
+        try:
+            records = await asyncio.to_thread(_query_ray_node_records)
+            return NodeView.from_ray_records(records)
+        except Exception:
+            logger.warning(
+                "Ray node-table query failed; node-level evidence falls back to convicted replicas", exc_info=True
+            )
+            return None
+
+    def _record_node_verdict(self, verdict: NodeFaultVerdict) -> None:
+        """Persist a node verdict; log the transition once, not on every round repeating it."""
+        now = time.monotonic()
+        previous = self._node_records.get(verdict.node_id)
+        if previous is None or previous.state is not verdict.severity:
+            logger.warning(
+                "node %s classified %s (%s; replicas=%s)",
+                verdict.node_id,
+                verdict.severity.value,
+                verdict.reason,
+                ", ".join(verdict.replicas),
+            )
+            self._node_records[verdict.node_id] = NodeFaultRecord(
+                state=verdict.severity, reason=verdict.reason, since=now, updated_at=now
+            )
+        else:
+            previous.reason = verdict.reason
+            previous.updated_at = now
+
+    def _reconcile_suspected_nodes(self, verdicts: list[NodeFaultVerdict]) -> None:
+        """A SUSPECTED node the GCS table now shows alive, and that raised no verdict this
+        round, is healthy again (the transient signal cleared)."""
+        if self._node_view is None:
+            return
+        judged = {verdict.node_id for verdict in verdicts}
+        for node_id, record in self._node_records.items():
+            if (
+                record.state is NodeFaultState.SUSPECTED
+                and node_id not in judged
+                and self._node_view.is_alive(node_id) is True
+            ):
+                record.state = NodeFaultState.HEALTHY
+                record.reason = "node_view_alive"
+                record.updated_at = time.monotonic()
 
     async def _probe_replica(self, replica) -> Optional[FaultEvidence]:
         """One health pass: actor states from Ray's state API (authoritative) + engine probe."""
+        node_id = getattr(replica, "server_node_id", None)
         actors = list(getattr(replica, "servers", []) or []) + list(getattr(replica, "workers", []) or [])
         for actor in actors:
             # Blocking state-API query — keep it off the manager actor's event loop.
             state_dict = await asyncio.to_thread(_get_actor_state_dict, actor)
             if state_dict is not None and state_dict.get("state") != "ALIVE":
-                return FaultEvidence(source="actor_state", error_class="ActorGCSDead")
+                return FaultEvidence(source="actor_state", error_class="ActorGCSDead", node_id=node_id)
         try:
             await asyncio.wait_for(replica.check_health(), timeout=_HEALTH_PROBE_TIMEOUT_S)
         except asyncio.TimeoutError:
-            return FaultEvidence(source="detect_faults", error_class="probe_timeout")
+            return FaultEvidence(source="detect_faults", error_class="probe_timeout", node_id=node_id)
         except Exception as exc:
             inner = _unwrap_ray_exception(exc)
-            return FaultEvidence(source="detect_faults", error_class=type(inner).__name__)
+            return FaultEvidence(source="detect_faults", error_class=type(inner).__name__, node_id=node_id)
         return None
 
-    async def _probe_and_classify(self, replica, key: str, proven_deaths_only: bool = False) -> None:
+    async def _probe_and_classify(
+        self, replica, key: str, proven_deaths_only: bool = False
+    ) -> Optional[tuple[Any, str, FaultEvidence]]:
+        """Probe one replica; return ``(replica, key, evidence)`` when this round convicts it.
+
+        The conviction is returned rather than acted on here so the round can group the
+        convictions by node first (see :func:`classify_node_faults`)."""
         if key in self._promoting:
             # A promotion retry is in flight; it owns the replica until it settles.
-            return
+            return None
         state = self._states.get(key, ReplicaRuntimeState.SERVING)
         if state in (ReplicaRuntimeState.RESTARTING, ReplicaRuntimeState.VERIFYING, ReplicaRuntimeState.DEAD):
             # RESTARTING / VERIFYING are driven by their own recovery task; DEAD is terminal.
-            return
+            return None
         if state == ReplicaRuntimeState.ISOLATED:
             # Conviction is irreversible in v1: once isolated (e.g. a restart deferred by the
             # anti-flap cooldown, or one that failed), retry recovery on the next regular poll
             # without requiring another failed probe.
             if proven_deaths_only or key in self._recovering:
-                return
-            self._on_confirmed(
-                replica, key, FaultEvidence(source="detect_faults", error_class="deferred_recovery_retry")
+                return None
+            return replica, key, FaultEvidence(
+                source="detect_faults",
+                error_class="deferred_recovery_retry",
+                node_id=getattr(replica, "server_node_id", None),
             )
-            return
         # SERVING, or COLD_START awaiting promotion — if it died meanwhile,
         # the poll is the backstop that convicts it.
         incarnation = self._incarnations.get(key, 0)
@@ -737,12 +1000,12 @@ class ReplicaFaultSupervisor:
         if self._incarnations.get(key, 0) != incarnation:
             # A recovery was scheduled while the probe ran: the evidence is about the
             # replica that was replaced and must not convict the replacement.
-            return
+            return None
         if self._states.get(key, ReplicaRuntimeState.SERVING) not in (
             ReplicaRuntimeState.SERVING,
             ReplicaRuntimeState.COLD_START,
         ):
-            return
+            return None
         if evidence is None:
             self._failed_rounds.pop(key, None)
             if (
@@ -751,11 +1014,11 @@ class ReplicaFaultSupervisor:
                 and self._states.get(key) == ReplicaRuntimeState.COLD_START
             ):
                 self._schedule_promotion_retry(replica, key)
-            return
+            return None
         if evidence.error_class not in _AUTHORITATIVE_DEATH_CLASSES:
             # Not a proven death: convict only if the next polling round fails too.
             if proven_deaths_only:
-                return
+                return None
             rounds = self._failed_rounds.get(key, 0) + 1
             self._failed_rounds[key] = rounds
             if rounds < _CONVICTION_ROUNDS:
@@ -766,18 +1029,19 @@ class ReplicaFaultSupervisor:
                     rounds,
                     _CONVICTION_ROUNDS,
                 )
-                return
+                return None
         self._failed_rounds.pop(key, None)
-        self._on_confirmed(replica, key, evidence)
+        return replica, key, evidence
 
     # ── orchestration ─────────────────────────────────────────────────────────
 
     def _on_confirmed(self, replica, key: str, evidence: FaultEvidence) -> None:
         logger.warning(
-            "replica %s confirmed dead (source=%s, error=%s) — scheduling recovery",
+            "replica %s confirmed dead (source=%s, error=%s, node=%s) — scheduling recovery",
             key,
             evidence.source,
             evidence.error_class,
+            evidence.node_id,
         )
         self._states[key] = ReplicaRuntimeState.ISOLATED
         self._pending_promotions.pop(key, None)  # whatever it held is gone with its engine
@@ -1301,6 +1565,15 @@ class ReplicaFaultSupervisor:
 
     def get_state(self, replica_key: str) -> ReplicaRuntimeState:
         return self._states.get(replica_key, ReplicaRuntimeState.SERVING)
+
+    def get_node_state(self, node_id: Optional[str]) -> NodeFaultState:
+        """The persisted node fault state of ``node_id`` (HEALTHY when never classified)."""
+        record = self._node_records.get(node_id) if node_id else None
+        return record.state if record is not None else NodeFaultState.HEALTHY
+
+    def get_node_record(self, node_id: Optional[str]) -> Optional[NodeFaultRecord]:
+        """The persisted node fault record (state, reason, timestamps), or ``None``."""
+        return self._node_records.get(node_id) if node_id else None
 
 
 async def probe_generation(engine: Any, *, paused: bool) -> None:

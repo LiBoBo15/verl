@@ -36,12 +36,24 @@ import verl.workers.rollout.replica as replica_module
 from verl.workers.rollout.fault_tolerance import (
     EngineProcessAccounting,
     FaultEvidence,
+    NodeFaultState,
+    NodeFaultVerdict,
+    NodeView,
     ReplicaFaultSupervisor,
     ReplicaRestartError,
     ReplicaRuntimeState,
     RestartBudget,
     WeightSourceOverride,
+    classify_node_faults,
     verify_process_dead,
+)
+from verl.workers.rollout.infra_control_plane import (
+    InfraControlPlane,
+    MachineState,
+    NoOpInfraControlPlane,
+    OperationContext,
+    RecoveryState,
+    RecoveryStrategy,
 )
 from verl.workers.rollout.llm_server import LLMServerClient, LLMServerManager
 from verl.workers.rollout.replica import RolloutMode, RolloutReplica, TokenOutput
@@ -1050,3 +1062,172 @@ class TestDetection:
             assert (replica.restarts, supervisor.get_state("0")) == (1, ReplicaRuntimeState.COLD_START)
 
         asyncio.run(scenario())
+
+
+def test_node_view_reads_the_gcs_node_table_and_expires():
+    view = NodeView.from_ray_records(
+        [
+            {"NodeID": "n-alive", "Alive": True},
+            {"NodeID": "n-dead", "Alive": False},
+            {"node_id": "n-state-dead", "state": "DEAD"},
+            {"node_id": "n-state-ok", "state": "ALIVE"},
+            {"NodeID": "n-no-liveness"},
+        ],
+        now=100.0,
+    )
+    assert view.is_alive("n-alive", now=100.0) is True
+    assert view.is_alive("n-dead", now=100.0) is False
+    assert view.is_alive("n-state-dead", now=100.0) is False
+    assert view.is_alive("n-state-ok", now=100.0) is True
+    assert view.is_alive("n-no-liveness", now=100.0) is None  # no liveness field: unknown, not dead
+    assert view.is_alive("n-missing", now=100.0) is None
+    assert view.is_alive(None, now=100.0) is None
+    # An expired view is unknown: a stale read never convicts a node.
+    assert view.is_alive("n-dead", now=100.0 + ft_module._NODE_VIEW_TTL_S + 1.0) is None
+    assert NodeView.from_ray_records(None) is None
+
+
+def test_node_level_classification_rules():
+    def evidence(node_id, error_class="ActorGCSDead"):
+        return FaultEvidence(source="actor_state", error_class=error_class, node_id=node_id)
+
+    # Authoritative GCS node-dead entry: the node is DEAD even when only one of its replicas
+    # has been convicted so far, and the verdict names the whole node (peer included).
+    view = NodeView.from_ray_records([{"NodeID": "n-dead", "Alive": False}], now=time.monotonic())
+    verdicts = classify_node_faults(
+        {"0": evidence("n-dead")},
+        {"0": "n-dead", "1": "n-dead"},
+        node_view=view,
+    )
+    assert verdicts == [NodeFaultVerdict("n-dead", NodeFaultState.DEAD, "ray_node_dead", ("0", "1"))]
+    # The GCS record can flip before any probe convicts a replica: still a node-level verdict.
+    assert classify_node_faults({}, {"0": "n-dead", "1": "n-dead"}, node_view=view) == [
+        NodeFaultVerdict("n-dead", NodeFaultState.DEAD, "ray_node_dead", ("0", "1"))
+    ]
+
+    # Without a node view, all replicas of a node convicted in the same round are the
+    # fallback evidence (the GCS actor state lagging behind the node death).
+    verdicts = classify_node_faults(
+        {"0": evidence("n-dead"), "1": evidence("n-dead")},
+        {"0": "n-dead", "1": "n-dead"},
+    )
+    assert verdicts == [NodeFaultVerdict("n-dead", NodeFaultState.DEAD, "all_replicas_convicted", ("0", "1"))]
+
+    # A single replica on a node whose view is unknown is only SUSPECTED: the process-level
+    # rebuild gets its try first, and node-level escalation follows if it fails.
+    verdicts = classify_node_faults({"0": evidence("n-one")}, {"0": "n-one"})
+    assert verdicts == [NodeFaultVerdict("n-one", NodeFaultState.SUSPECTED, "single_replica_node_unconfirmed", ("0",))]
+
+    # A healthy GCS node entry keeps the fault at process level even when every replica on it
+    # failed this round; a partial round on a multi-replica node yields no node verdict.
+    view_alive = NodeView.from_ray_records([{"NodeID": "n-alive", "Alive": True}], now=time.monotonic())
+    assert (
+        classify_node_faults(
+            {"0": evidence("n-alive"), "1": evidence("n-alive")},
+            {"0": "n-alive", "1": "n-alive"},
+            node_view=view_alive,
+        )
+        == []
+    )
+    assert classify_node_faults({"0": evidence("n-two")}, {"0": "n-two", "1": "n-two"}) == []
+    # Evidence without its own node id falls back to the replica -> node mapping.
+    assert classify_node_faults(
+        {"0": FaultEvidence(source="detect_faults", error_class="probe_timeout")},
+        {"0": "n-one"},
+    ) == [NodeFaultVerdict("n-one", NodeFaultState.SUSPECTED, "single_replica_node_unconfirmed", ("0",))]
+
+
+class TestNodeLevelDetection:
+    """Node-level verdicts recorded by the detection round (the pure classification is
+    covered above; here the round feeds it the GCS node view and the replica node ids)."""
+
+    def test_a_dead_gcs_node_records_a_node_level_verdict(self, monkeypatch):
+        dead, peer = _ProbeReplica(0, [EngineDeadError("engine core died")]), _ProbeReplica(1, [None])
+        dead.server_node_id = peer.server_node_id = "node-a"
+        isolated = []
+        supervisor, _ = TestDetection._supervisor([dead, peer], isolated)
+        monkeypatch.setattr(ft_module, "_query_ray_node_records", lambda: [{"NodeID": "node-a", "Alive": False}])
+
+        async def scenario():
+            await supervisor.detect_faults()
+            await asyncio.gather(*supervisor._recovery_tasks)
+
+        asyncio.run(scenario())
+        record = supervisor.get_node_record("node-a")
+        assert supervisor.get_node_state("node-a") is NodeFaultState.DEAD
+        assert record is not None and record.reason == "ray_node_dead"
+        # The per-replica recovery path still runs in this milestone; the verdict is the
+        # node-level hook the removal/relocation path consumes.
+        assert (dead.restarts, peer.restarts) == (1, 0)
+
+    def test_a_dead_gcs_node_is_classified_even_when_every_probe_still_passes(self, monkeypatch):
+        first, second = _ProbeReplica(0, [None]), _ProbeReplica(1, [None])
+        first.server_node_id = second.server_node_id = "node-d"
+        supervisor, _ = TestDetection._supervisor([first, second], [])
+        monkeypatch.setattr(ft_module, "_query_ray_node_records", lambda: [{"NodeID": "node-d", "Alive": False}])
+
+        async def scenario():
+            await supervisor.detect_faults()
+
+        asyncio.run(scenario())
+        record = supervisor.get_node_record("node-d")
+        assert record is not None
+        assert (record.state, record.reason) == (NodeFaultState.DEAD, "ray_node_dead")
+        # No probe convicted anything, so the per-replica path did not restart them.
+        assert (first.restarts, second.restarts) == (0, 0)
+
+    def test_all_replicas_convicted_without_a_node_view_classify_the_node_dead(self, monkeypatch):
+        first, second = _ProbeReplica(0, [EngineDeadError("died")]), _ProbeReplica(1, [EngineDeadError("died")])
+        first.server_node_id = second.server_node_id = "node-b"
+        supervisor, _ = TestDetection._supervisor([first, second], [])
+        monkeypatch.setattr(ft_module, "_query_ray_node_records", lambda: None)
+
+        async def scenario():
+            await supervisor.detect_faults()
+            await asyncio.gather(*supervisor._recovery_tasks)
+
+        asyncio.run(scenario())
+        record = supervisor.get_node_record("node-b")
+        assert record is not None
+        assert (record.state, record.reason) == (NodeFaultState.DEAD, "all_replicas_convicted")
+
+    def test_a_single_replica_on_an_unknown_node_is_suspected_and_clears_when_the_view_recovers(self, monkeypatch):
+        replica = _ProbeReplica(0, [EngineDeadError("died")])
+        replica.server_node_id = "node-c"
+        supervisor, _ = TestDetection._supervisor([replica], [])
+        records = {"now": None}
+        monkeypatch.setattr(ft_module, "_query_ray_node_records", lambda: records["now"])
+
+        async def scenario():
+            await supervisor.detect_faults()
+            await asyncio.gather(*supervisor._recovery_tasks)
+            assert supervisor.get_node_state("node-c") is NodeFaultState.SUSPECTED
+            records["now"] = [{"NodeID": "node-c", "Alive": True}]
+            await supervisor.detect_faults()
+            assert supervisor.get_node_state("node-c") is NodeFaultState.HEALTHY
+
+        asyncio.run(scenario())
+
+
+def test_noop_infra_control_plane_is_inert():
+    async def scenario():
+        plane = NoOpInfraControlPlane()
+        assert isinstance(plane, InfraControlPlane)
+        health = await plane.query_machine_health({"NodeID": "n"}, timeout_s=1.0)
+        assert health.state is MachineState.UNKNOWN
+        assert health.is_healthy(now=health.observed_at) is False  # UNKNOWN is never healthy
+        assert health.is_fresh(now=health.observed_at) is True
+        assert health.is_fresh(now=health.valid_until + 1.0) is False  # expired reports are unknown too
+        operation = await plane.recover_machine(
+            {"NodeID": "n"},
+            OperationContext(operation_id="op-1"),
+            strategy=RecoveryStrategy.REPAIR,
+            timeout_s=1.0,
+        )
+        assert (operation.operation_id, operation.state) == ("op-1", RecoveryState.REFUSED)
+        assert operation.detail == "provider_not_configured"
+        assert await plane.get_recovery_status("op-1") is None
+        events = [event async for event in plane.subscribe_node_events([{"NodeID": "n"}], timeout_s=1.0)]
+        assert events == []
+
+    asyncio.run(scenario())
