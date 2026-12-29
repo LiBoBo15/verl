@@ -39,6 +39,7 @@ __all__ = [
     "RolloutConfig",
     "RolloutQuantizationConfig",
     "CheckpointEngineConfig",
+    "GracefulRemovalConfig",
     "RolloutFaultToleranceConfig",
 ]
 
@@ -152,6 +153,26 @@ class CheckpointEngineConfig(BaseConfig):
 
 
 @dataclass
+class GracefulRemovalConfig(BaseConfig):
+    """Time budgets of graceful removal (Level 2 drain).
+
+    ``drain_timeout_s`` bounds how long in-flight requests may finish after a replica
+    leaves the load balancer, ``abort_timeout_s`` bounds the abort-only cancellation of
+    what is left, and ``sync_hold_timeout_s`` bounds how long a DRAINING replica waits
+    for an in-flight weight sync before it stays DRAINING and reports ``held``.
+    """
+
+    drain_timeout_s: float = 60.0
+    """In-flight request drain budget after the replica leaves the load balancer."""
+
+    abort_timeout_s: float = 10.0
+    """Bound on the abort-only cancellation of requests left after the drain budget."""
+
+    sync_hold_timeout_s: float = 600.0
+    """Bound on the mid-sync hold: how long teardown waits for an in-flight weight sync."""
+
+
+@dataclass
 class RolloutFaultToleranceConfig(BaseConfig):
     """Rollout-side fault tolerance.
 
@@ -166,6 +187,10 @@ class RolloutFaultToleranceConfig(BaseConfig):
     before any engine launches (the trainer at its construction, the pool again when it is created);
     every other engine is admitted, fault-injection verified only for nccl (the name the hccl engine
     registers under on Ascend).
+
+    Graceful removal (Level 2) is exposed through the manager's ``request_drain`` /
+    ``notify_node_drain`` RPCs and ``get_membership``; its time budgets live in
+    :class:`GracefulRemovalConfig`.
     """
 
     enabled: bool = False
@@ -211,6 +236,10 @@ class RolloutFaultToleranceConfig(BaseConfig):
     max_request_replays: int = 3
     """Replays a single request may spend on engine failures before it fails
     (within the internal 5-minute recovery window)."""
+
+    graceful_removal: GracefulRemovalConfig = field(default_factory=GracefulRemovalConfig)
+    """Time budgets of graceful removal (Level 2 drain): in-flight drain,
+    abort-only cancellation, and the mid-sync hold before teardown."""
 
 
 @dataclass

@@ -369,7 +369,8 @@ moe_load_balance_metrics_interval: 0
 
 # Rollout-side fault tolerance. Everything it adds is gated by
 # fault_tolerance.enabled (default false): the default behavior is unchanged.
-# All timeouts, budget shape and bounded waits are internal constants.
+# All timeouts, budget shape and bounded waits are internal constants except
+# the graceful_removal budgets below.
 fault_tolerance:
 
   # Target class for fault-tolerance config
@@ -443,6 +444,25 @@ fault_tolerance:
 
   # Replays a single request may spend on engine failures before it fails.
   max_request_replays: 3
+
+  graceful_removal:
+
+    # Target class for graceful-removal timeouts
+    _target_: verl.workers.config.GracefulRemovalConfig
+
+    # In-flight request drain budget after a replica leaves the load balancer:
+    # requests already admitted may finish within this bound, then what is left
+    # is cancelled by the bounded abort-only call.
+    drain_timeout_s: 60.0
+
+    # Bound on the abort-only cancellation of the requests left after the drain
+    # budget expired (abort_all_requests(reject_request=True, abort_only=True)).
+    abort_timeout_s: 10.0
+
+    # Mid-sync drain hold: how long a DRAINING replica waits for an in-flight
+    # weight sync before it stays DRAINING and reports a held receipt instead
+    # of tearing down an engine that is receiving weights.
+    sync_hold_timeout_s: 600.0
 
 
 # profile the rollout model in `generate_sequence`

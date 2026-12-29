@@ -46,7 +46,8 @@ import math
 import os
 import sys
 import time
-from collections.abc import Mapping
+import uuid
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Optional
@@ -197,10 +198,12 @@ def is_engine_failure(exc: BaseException) -> bool:
 
 class ReplicaRuntimeState(str, Enum):
     SERVING = "serving"
+    DRAINING = "draining"
     ISOLATED = "isolated"
     RESTARTING = "restarting"
     COLD_START = "cold_start"
     VERIFYING = "verifying"
+    REMOVED = "removed"
     DEAD = "dead"
 
 
@@ -733,6 +736,117 @@ def _locate_cold_start_checkpoint(root: str) -> tuple[str, int]:
     raise CheckpointUnavailable(f"step {tracked_step} carries no engine-cold-startable HF export")
 
 
+# ── Graceful removal (Level 2) ────────────────────────────────────────────────
+
+
+@dataclass(frozen=True)
+class MembershipView:
+    """Partition of the supervised replicas by lifecycle phase, as sorted replica keys.
+
+    ``serving`` is registered with the load balancer, ``draining`` is being gracefully
+    removed, ``rebuilding`` covers fault recovery (ISOLATED, RESTARTING, COLD_START,
+    VERIFYING), ``removed`` is deregistered and returned to the pool, and ``dead`` is the
+    terminal fail-closed state.
+    """
+
+    serving: tuple[str, ...] = ()
+    draining: tuple[str, ...] = ()
+    rebuilding: tuple[str, ...] = ()
+    removed: tuple[str, ...] = ()
+    dead: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class DrainReceipt:
+    """Outcome of one graceful-removal request for a replica.
+
+    ``outcome`` is one of ``"drained"`` (in-flight requests finished within the drain
+    budget, then the replica was torn down and REMOVED), ``"aborted"`` (the drain budget
+    expired, the bounded abort cancelled what was left, and the replica was REMOVED),
+    ``"removed"`` (passive removal after node loss, or an idempotent observation),
+    ``"held"`` (a weight sync stayed in flight past the hold budget; the replica stays
+    DRAINING and a later request or the end of that sync resumes), ``"pending"`` (the
+    replica was rebuilding; the drain runs when the rebuild finishes), ``"dead"``
+    (terminal), ``"not_found"`` (no supervised replica matched the key), or ``"failed"`` /
+    ``"state_changed"`` (teardown failed fail-closed or the fault path took over).
+    """
+
+    replica_key: str
+    state: Optional[ReplicaRuntimeState] = None
+    operation_id: Optional[str] = None
+    outcome: str = "drained"
+    drained: bool = False
+    aborted: bool = False
+    pending: bool = False
+    held: bool = False
+    aborted_count: int = 0
+    request_ids: tuple[str, ...] = ()
+    server_results: tuple[Any, ...] = ()
+    error: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class _DrainRequest:
+    """Parameters of one graceful-removal request, kept while its transition runs.
+
+    ``deadline_s`` overrides the configured natural-drain budget for this request
+    (``None`` uses ``graceful_removal.drain_timeout_s``).
+    """
+
+    operation_id: Optional[str] = None
+    deadline_s: Optional[float] = None
+    skip_node_local: bool = False
+
+
+_GRACEFUL_REMOVAL_DEFAULTS = {
+    "drain_timeout_s": 60.0,
+    "abort_timeout_s": 10.0,
+    "sync_hold_timeout_s": 600.0,
+}
+
+
+def _config_value(obj: Any, name: str, default: Any = None) -> Any:
+    """Read ``name`` from a dataclass config, SimpleNamespace, OmegaConf node, or plain mapping."""
+    if obj is None:
+        return default
+    if isinstance(obj, Mapping):
+        value = obj.get(name, default)
+    else:
+        try:
+            value = getattr(obj, name, default)
+        except Exception:
+            value = default
+        if value is None:
+            getter = getattr(obj, "get", None)
+            if callable(getter):
+                try:
+                    value = getter(name, default)
+                except Exception:
+                    value = default
+    return default if value is None else value
+
+
+def _parse_abort_result(result: Any) -> tuple[int, tuple[str, ...], tuple[Any, ...]]:
+    """Normalize the abort receipt of a replica into ``(aborted_count, request_ids, server_results)``."""
+    if not result:
+        return 0, (), ()
+    if isinstance(result, Mapping):
+        count = int(result.get("aborted_count", 0) or 0)
+        request_ids = tuple(str(request_id) for request_id in (result.get("request_ids") or ()))
+        server_results = tuple(result.get("server_results") or ())
+        return count, request_ids, server_results
+    if isinstance(result, (list, tuple)):
+        count = sum(int(item.get("aborted_count", 0) or 0) for item in result if isinstance(item, Mapping))
+        request_ids = tuple(
+            str(request_id)
+            for item in result
+            if isinstance(item, Mapping)
+            for request_id in (item.get("request_ids") or ())
+        )
+        return count, request_ids, tuple(result)
+    return 0, (), ()
+
+
 # ── Supervisor ────────────────────────────────────────────────────────────────
 
 
@@ -820,6 +934,20 @@ class ReplicaFaultSupervisor:
         """A COLD_START replica that was not promoted to a version it may hold, by key, with
         that version: the polling rounds retry it (see _promote)."""
         self._promoting: set[str] = set()
+        self._drain_tasks: dict[str, asyncio.Task] = {}
+        """In-flight graceful-removal task per replica key: one transition at a time."""
+        self._pending_drains: dict[str, _DrainRequest] = {}
+        """Drains requested while their replica was rebuilding, run when the rebuild settles."""
+        self._drain_params: dict[str, _DrainRequest] = {}
+        """Request parameters of a DRAINING replica, kept across a mid-sync hold for resumption."""
+        self._drain_progress: dict[str, dict[str, Any]] = {}
+        """Accumulated drain/abort receipt parts of a DRAINING replica, reused on resumption."""
+        self._drain_receipts: dict[str, DrainReceipt] = {}
+        """Final receipt per removed (or failed) replica, returned by idempotent re-requests."""
+        self._sync_in_flight: bool = False
+        """A weight sync is between its update-entry target probe and its completion notice."""
+        self._sync_idle: asyncio.Event = asyncio.Event()
+        self._sync_idle.set()
 
     def _replicas(self) -> list:
         """The replicas of the supervised pool, as the manager holds them now."""
@@ -830,6 +958,15 @@ class ReplicaFaultSupervisor:
     @staticmethod
     def _replica_key(replica) -> str:
         return f"{replica.replica_rank}{getattr(replica, 'name_suffix', '') or ''}"
+
+    def _graceful_timeout(self, name: str) -> float:
+        """One graceful-removal timeout from ``fault_tolerance.graceful_removal`` (with defaults)."""
+        graceful = getattr(self._config, "graceful_removal", None)
+        value = _config_value(graceful, name, _GRACEFUL_REMOVAL_DEFAULTS[name])
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return _GRACEFUL_REMOVAL_DEFAULTS[name]
 
     # ── lifecycle ─────────────────────────────────────────────────────────────
 
@@ -979,14 +1116,31 @@ class ReplicaFaultSupervisor:
             # A promotion retry is in flight; it owns the replica until it settles.
             return None
         state = self._states.get(key, ReplicaRuntimeState.SERVING)
-        if state in (ReplicaRuntimeState.RESTARTING, ReplicaRuntimeState.VERIFYING, ReplicaRuntimeState.DEAD):
-            # RESTARTING / VERIFYING are driven by their own recovery task; DEAD is terminal.
+        if state in (
+            ReplicaRuntimeState.RESTARTING,
+            ReplicaRuntimeState.VERIFYING,
+            ReplicaRuntimeState.DRAINING,
+            ReplicaRuntimeState.REMOVED,
+            ReplicaRuntimeState.DEAD,
+        ):
+            # RESTARTING / VERIFYING are driven by their own recovery task; DRAINING owns
+            # the replica's teardown; REMOVED and DEAD are terminal for this pool.
+            return None
+        if state == ReplicaRuntimeState.COLD_START and key in self._pending_drains:
+            # A drain was requested while this replica was rebuilding; do not wait for a
+            # promotion that would register it, remove it now.
+            self._handoff_pending_drain(replica, key)
             return None
         if state == ReplicaRuntimeState.ISOLATED:
             # Conviction is irreversible in v1: once isolated (e.g. a restart deferred by the
             # anti-flap cooldown, or one that failed), retry recovery on the next regular poll
             # without requiring another failed probe.
             if proven_deaths_only or key in self._recovering:
+                return None
+            if key in self._pending_drains:
+                # A drain arrived while the replica was isolated; the fault path has settled,
+                # so the drain takes over instead of restarting a replica about to be removed.
+                self._handoff_pending_drain(replica, key)
                 return None
             return replica, key, FaultEvidence(
                 source="detect_faults",
@@ -1080,6 +1234,12 @@ class ReplicaFaultSupervisor:
         # the next sync rebuilds under a new group name (also holds on DEAD).
         await self._isolate(replica, key)
         self._manager.invalidate_group()
+        if self._pending_drains.get(key) is not None:
+            # A drain was requested while this recovery was being set up: remove the replica
+            # instead of restarting it, and let the drain own it from here on.
+            if self._handoff_pending_drain(replica, key):
+                logger.info("replica %s isolated with a drain pending; removing instead of restarting", key)
+            return
 
         budget = self._budgets.get(key)
         if budget is None:
@@ -1089,6 +1249,7 @@ class ReplicaFaultSupervisor:
         if verdict == "exhausted":
             logger.error("restart budget exhausted for replica %s — going DEAD", key)
             self._states[key] = ReplicaRuntimeState.DEAD
+            self._forget_drain(key)
             self._check_all_dead()
             return
         if verdict == "cooldown":
@@ -1108,6 +1269,7 @@ class ReplicaFaultSupervisor:
         except ReplicaTeardownError:
             logger.exception("teardown verification failed for replica %s — going DEAD", key)
             self._states[key] = ReplicaRuntimeState.DEAD
+            self._forget_drain(key)
             self._check_all_dead()
             return
         except Exception:
@@ -1117,6 +1279,9 @@ class ReplicaFaultSupervisor:
 
         if override is None:
             self._states[key] = ReplicaRuntimeState.COLD_START
+            if self._handoff_pending_drain(replica, key):
+                logger.info("replica %s finished rebuilding into a pending drain", key)
+                return
             # Deferred weight sync: wait for the next weight sync; its
             # completion notification (weight_sync_succeeded) finishes recovery.
             logger.warning(
@@ -1139,6 +1304,9 @@ class ReplicaFaultSupervisor:
                 "could not stamp replica %s with its checkpoint version; deferring to the next weight sync", key
             )
             self._states[key] = ReplicaRuntimeState.COLD_START
+            if self._handoff_pending_drain(replica, key):
+                logger.info("replica %s finished rebuilding into a pending drain", key)
+                return
             return
         if await self._promote(replica, key, override.global_steps):
             logger.info("replica %s recovered via checkpoint cold start at version %s", key, override.global_steps)
@@ -1161,6 +1329,10 @@ class ReplicaFaultSupervisor:
         COLD_START while a sync was already in flight, or one a failed checkpoint cold start left
         stamped with an older version. Without a version nothing is promoted; a failed promotion
         returns the replica to COLD_START, to be retried by the polling rounds."""
+        # Clear the in-flight marker before anything else: a drain holding on this sync
+        # has to resume even when the notification carries no version stamp.
+        self._sync_in_flight = False
+        self._sync_idle.set()
         if global_steps is None:
             logger.info(
                 "weight sync without a version stamp completed; COLD_START replicas wait for the next versioned sync"
@@ -1185,11 +1357,12 @@ class ReplicaFaultSupervisor:
         if promoted:
             await self._refresh_metrics()
 
-    async def _isolate(self, replica, key: str) -> None:
-        """LB CAS fence + best-effort abort of the dead replica.
+    def _remove_from_load_balancer(self, replica) -> None:
+        """LB CAS fence of the replica's request endpoints, then sync the pool registry.
 
-        The balancer is embedded in the manager actor (the supervisor's host),
-        so these are in-process calls — no cross-actor RPC."""
+        The balancer is embedded in the manager actor (the supervisor's host), so these
+        are in-process calls — no cross-actor RPC. ``remove_server_if_current`` is
+        ABA-safe: an endpoint re-bound to a replacement server is left in place."""
         lb = self._manager.global_load_balancer
         for address, handle in replica.get_request_server_endpoints():
             if address is None:
@@ -1203,6 +1376,10 @@ class ReplicaFaultSupervisor:
                 except Exception:
                     logger.warning("remove_servers fallback failed (non-fatal)", exc_info=True)
         self._manager.refresh_pool_registry()
+
+    async def _isolate(self, replica, key: str) -> None:
+        """LB CAS fence + best-effort abort of the dead replica."""
+        self._remove_from_load_balancer(replica)
         try:
             await asyncio.wait_for(replica.abort_all_requests(reject_request=True), timeout=PROBE_TIMEOUT_S)
         except Exception:
@@ -1294,10 +1471,20 @@ class ReplicaFaultSupervisor:
                     self._pending_promotions.pop(key, None)
                     logger.info("replica %s holds version %s, not %s: it waits for its own sync", key, actual, version)
                     self._states[key] = ReplicaRuntimeState.COLD_START
+                    if self._handoff_pending_drain(replica, key):
+                        logger.info("replica %s waits for a sync with a drain pending; draining instead", key)
                 return False
             await asyncio.wait_for(replica.check_health(), timeout=_HEALTH_PROBE_TIMEOUT_S)
             if convicted():
                 return False  # an answer from before the conviction registers nothing
+            if self._pending_drains.get(key) is not None:
+                # A drain arrived while this replica was rebuilding. It passed the
+                # verification gate with no traffic yet, so take it out instead of
+                # registering it (a registration would have to be undone right away).
+                self._pending_promotions.pop(key, None)
+                if self._handoff_pending_drain(replica, key):
+                    logger.info("replica %s verified with a drain pending; draining instead of registering", key)
+                return False
             await self._register(replica, key)
         except Exception as exc:
             if not convicted():
@@ -1309,6 +1496,8 @@ class ReplicaFaultSupervisor:
                     exc,
                 )
                 self._states[key] = ReplicaRuntimeState.COLD_START
+                if self._handoff_pending_drain(replica, key):
+                    logger.info("replica %s failed verification with a drain pending; draining instead", key)
             return False
         self._pending_promotions.pop(key, None)
         logger.info("replica %s recovered at version %s (verified, registered)", key, actual)
@@ -1350,10 +1539,403 @@ class ReplicaFaultSupervisor:
         self._states[key] = ReplicaRuntimeState.SERVING
         self._manager.refresh_pool_registry()
 
+    # ── graceful removal (Level 2) ────────────────────────────────────────────
+
+    def _forget_drain(self, key: str) -> None:
+        """Drop the drain bookkeeping of a replica that reached DEAD: the fault path
+        owns it from then on, so a pending request can no longer remove it."""
+        self._pending_drains.pop(key, None)
+        self._drain_params.pop(key, None)
+        self._drain_progress.pop(key, None)
+        self._drain_receipts.pop(key, None)
+
+    def _handoff_pending_drain(self, replica, key: str) -> bool:
+        """Turn a drain that was requested while the replica was rebuilding into a
+        DRAINING transition now that the rebuild has settled (or failed to verify).
+
+        Called after a rebuild finishes and before a promotion registers the replica:
+        the pending request replaces registration, so the rebuilt engine goes from
+        the verification gate straight into the drain's teardown."""
+        request = self._pending_drains.pop(key, None)
+        if request is None:
+            return False
+        self._states[key] = ReplicaRuntimeState.DRAINING
+        self._drain_params[key] = request
+        self._drain_progress.pop(key, None)
+        self._drain_receipts.pop(key, None)
+        self._schedule_drain(replica, key, request)
+        return True
+
+    def _schedule_drain(self, replica, key: str, request: _DrainRequest) -> asyncio.Task:
+        """One drain transition at a time per replica: a second request awaits the
+        task already in flight instead of starting a competing transition."""
+        existing = self._drain_tasks.get(key)
+        if existing is not None and not existing.done():
+            return existing
+        task = asyncio.create_task(self._run_drain_task(replica, key, request))
+        self._drain_tasks[key] = task
+
+        def _done(finished: asyncio.Task) -> None:
+            if self._drain_tasks.get(key) is finished:
+                self._drain_tasks.pop(key, None)
+            if not finished.cancelled():
+                error = finished.exception()
+                if error is not None:
+                    logger.warning(
+                        "drain task for replica %s raised",
+                        key,
+                        exc_info=(type(error), error, error.__traceback__),
+                    )
+
+        task.add_done_callback(_done)
+        return task
+
+    async def _run_drain_task(self, replica, key: str, request: _DrainRequest) -> DrainReceipt:
+        """Run one drain transition; any failure keeps the replica fenced in DRAINING
+        (fail-closed) and is reported as a ``failed`` receipt."""
+        incarnation = self._incarnations.get(key, 0)
+        try:
+            return await self._drain_replica(replica, key, request, incarnation)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.exception("graceful removal of replica %s failed", key)
+            progress = self._drain_progress.get(key, {})
+            state = self._states.get(key)
+            receipt = self._build_receipt(
+                key,
+                request,
+                state=state,
+                outcome="failed",
+                progress=progress,
+                error=f"{type(exc).__name__}: {exc}",
+            )
+            self._drain_receipts[key] = receipt
+            return receipt
+
+    def _drain_still_owned(self, key: str, incarnation: int) -> bool:
+        """Whether the drain still owns the replica: DRAINING and not re-incarnated by
+        a recovery that took the replica over (the fault path always wins)."""
+        return (
+            self._states.get(key, ReplicaRuntimeState.SERVING) is ReplicaRuntimeState.DRAINING
+            and self._incarnations.get(key, 0) == incarnation
+        )
+
+    def _build_receipt(
+        self,
+        key: str,
+        request: _DrainRequest,
+        *,
+        state: Optional[ReplicaRuntimeState],
+        outcome: str,
+        progress: Optional[Mapping[str, Any]] = None,
+        operation_id: Optional[str] = None,
+        error: Optional[str] = None,
+    ) -> DrainReceipt:
+        progress = progress or {}
+        operation_id = operation_id or progress.get("operation_id") or request.operation_id
+        return DrainReceipt(
+            replica_key=key,
+            state=state,
+            operation_id=operation_id,
+            outcome=outcome,
+            drained=bool(progress.get("drained", False)),
+            aborted=bool(progress.get("aborted_path", False)),
+            pending=outcome == "pending",
+            held=outcome == "held",
+            aborted_count=int(progress.get("aborted_count", 0) or 0),
+            request_ids=tuple(progress.get("request_ids", ()) or ()),
+            server_results=tuple(progress.get("server_results", ()) or ()),
+            error=error if error is not None else progress.get("error"),
+        )
+
+    def _finish_state_changed(
+        self, key: str, request: _DrainRequest, progress: Mapping[str, Any]
+    ) -> DrainReceipt:
+        """The replica left DRAINING while the transition was in flight (the fault
+        path took over): report it, drop this transition's progress, tear nothing down."""
+        state = self._states.get(key)
+        self._drain_progress.pop(key, None)
+        self._drain_params.pop(key, None)
+        return self._build_receipt(key, request, state=state, outcome="state_changed", progress=progress)
+
+    def _drain_timeout(self, request: _DrainRequest) -> float:
+        if request.deadline_s is not None:
+            return float(request.deadline_s)
+        return self._graceful_timeout("drain_timeout_s")
+
+    def _resume_drain_request(self, key: str, request: _DrainRequest) -> _DrainRequest:
+        """Merge a new request into the parameters of a held drain (the first operation
+        id wins; a later deadline or skip flag can still tighten the resume)."""
+        stored = self._drain_params.get(key)
+        if stored is None:
+            merged = request
+        else:
+            merged = _DrainRequest(
+                operation_id=stored.operation_id or request.operation_id,
+                deadline_s=request.deadline_s if request.deadline_s is not None else stored.deadline_s,
+                skip_node_local=stored.skip_node_local or request.skip_node_local,
+            )
+        self._drain_params[key] = merged
+        return merged
+
+    async def _drain_replica(
+        self, replica, key: str, request: _DrainRequest, incarnation: int
+    ) -> DrainReceipt:
+        """The four steps of graceful removal, resumable after a mid-sync hold.
+
+        1. LB CAS removal: stop new requests, leave in-flight requests running.
+        2. Bounded ``drain_requests``; on timeout (or error) abort-only
+           ``abort_all_requests`` with a receipt of what was cancelled.
+        3. Leave the weight-sync set and hold while a weight sync is in flight.
+        4. Verified teardown + release of owned placement groups -> REMOVED.
+
+        Each completed step is recorded in ``_drain_progress`` so a drain that was
+        held waiting for a weight sync resumes at the teardown once the sync ends
+        (or on a later request), never repeating the drain/abort accounting."""
+        progress = self._drain_progress.setdefault(key, {})
+        progress["operation_id"] = progress.get("operation_id") or request.operation_id or uuid.uuid4().hex
+        if not self._drain_still_owned(key, incarnation):
+            return self._finish_state_changed(key, request, progress)
+
+        # Step 1: stop routing new requests to the replica (ABA-safe, in-process LB).
+        if not progress.get("lb_removed"):
+            self._remove_from_load_balancer(replica)
+            progress["lb_removed"] = True
+
+        # Step 2: let in-flight requests finish within the drain budget, then abort
+        # what is left (abort_only: admission is irrelevant, the replica left the LB).
+        if not progress.get("drain_done"):
+            drain_timeout_s = self._drain_timeout(request)
+            try:
+                await asyncio.wait_for(replica.drain_requests(), timeout=drain_timeout_s)
+                progress["drained"] = True
+            except asyncio.TimeoutError:
+                logger.warning(
+                    "replica %s did not finish its in-flight requests within %.1fs; aborting them",
+                    key,
+                    drain_timeout_s,
+                )
+                progress["drained"] = False
+            except Exception:
+                logger.warning("drain_requests failed on replica %s; aborting its requests", key, exc_info=True)
+                progress["drained"] = False
+            progress["drain_done"] = True
+            if not self._drain_still_owned(key, incarnation):
+                return self._finish_state_changed(key, request, progress)
+        if not progress["drained"] and not progress.get("abort_done"):
+            progress["aborted_path"] = True
+            abort_timeout_s = self._graceful_timeout("abort_timeout_s")
+            try:
+                result = await asyncio.wait_for(
+                    replica.abort_all_requests(reject_request=True, abort_only=True),
+                    timeout=abort_timeout_s,
+                )
+                aborted_count, request_ids, server_results = _parse_abort_result(result)
+                progress["aborted_count"] = aborted_count
+                progress["request_ids"] = request_ids
+                progress["server_results"] = server_results
+                if aborted_count:
+                    logger.warning(
+                        "replica %s: aborted %d in-flight request(s) after the drain budget expired",
+                        key,
+                        aborted_count,
+                    )
+            except asyncio.TimeoutError:
+                progress["error"] = f"abort_all_requests timed out after {abort_timeout_s}s"
+                logger.warning("abort_all_requests on replica %s timed out after %.1fs", key, abort_timeout_s)
+            except Exception as exc:
+                progress["error"] = f"abort_all_requests failed: {type(exc).__name__}: {exc}"
+                # The replica may already be gone; the teardown ladder decides fail-closed.
+                logger.warning("abort_all_requests failed on replica %s", key, exc_info=True)
+            progress["abort_done"] = True
+            if not self._drain_still_owned(key, incarnation):
+                return self._finish_state_changed(key, request, progress)
+
+        # Step 3: the replica is DRAINING, so it is no longer syncable; compare the
+        # issued membership to re-fence the weight-sync group (generation bump).
+        if not progress.get("sync_notified"):
+            self.syncable_replicas()
+            progress["sync_notified"] = True
+
+        # Mid-sync hold: never tear down an engine that is receiving weights.
+        if self._sync_in_flight:
+            sync_hold_timeout_s = self._graceful_timeout("sync_hold_timeout_s")
+            deadline = time.monotonic() + sync_hold_timeout_s
+            while self._sync_in_flight:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                try:
+                    await asyncio.wait_for(self._sync_idle.wait(), timeout=remaining)
+                except asyncio.TimeoutError:
+                    break
+            if not self._drain_still_owned(key, incarnation):
+                return self._finish_state_changed(key, request, progress)
+            if self._sync_in_flight:
+                logger.warning(
+                    "replica %s held in DRAINING: a weight sync is still in flight after %.1fs",
+                    key,
+                    sync_hold_timeout_s,
+                )
+                return self._build_receipt(
+                    key, request, state=ReplicaRuntimeState.DRAINING, outcome="held", progress=progress
+                )
+
+        # Step 4: verified teardown and resource release; fail-closed on any failure.
+        if not self._drain_still_owned(key, incarnation):
+            return self._finish_state_changed(key, request, progress)
+        try:
+            await replica.teardown(skip_node_local=request.skip_node_local)
+        except Exception as exc:
+            logger.exception("teardown failed for replica %s; keeping it DRAINING (fail-closed)", key)
+            receipt = self._build_receipt(
+                key,
+                request,
+                state=ReplicaRuntimeState.DRAINING,
+                outcome="failed",
+                progress=progress,
+                error=f"{type(exc).__name__}: {exc}",
+            )
+            self._drain_receipts[key] = receipt
+            return receipt
+
+        self._states[key] = ReplicaRuntimeState.REMOVED
+        self._manager.refresh_pool_registry()
+        outcome = "drained" if progress.get("drained") else "aborted"
+        receipt = self._build_receipt(
+            key, request, state=ReplicaRuntimeState.REMOVED, outcome=outcome, progress=progress
+        )
+        self._drain_receipts[key] = receipt
+        self._drain_progress.pop(key, None)
+        self._drain_params.pop(key, None)
+        logger.info(
+            "replica %s gracefully removed (outcome=%s, aborted_count=%d)", key, outcome, receipt.aborted_count
+        )
+        return receipt
+
+    async def _drain_one(self, key: str, replica, request: _DrainRequest) -> DrainReceipt:
+        """Idempotent entry of one replica: route by its current state."""
+        if replica is None:
+            return DrainReceipt(replica_key=key, outcome="not_found", operation_id=request.operation_id)
+        state = self._state_of(replica)
+        if state is ReplicaRuntimeState.DEAD:
+            return DrainReceipt(
+                replica_key=key, state=state, operation_id=request.operation_id, outcome="dead"
+            )
+        if state is ReplicaRuntimeState.REMOVED:
+            return self._drain_receipts.get(key) or DrainReceipt(
+                replica_key=key, state=state, operation_id=request.operation_id, outcome="removed"
+            )
+        if state is ReplicaRuntimeState.DRAINING:
+            task = self._drain_tasks.get(key)
+            if task is not None and not task.done():
+                return await asyncio.shield(task)
+            # Held or failed before: resume from the recorded progress.
+            merged = self._resume_drain_request(key, request)
+            task = self._schedule_drain(replica, key, merged)
+            return await asyncio.shield(task)
+        if state in (
+            ReplicaRuntimeState.ISOLATED,
+            ReplicaRuntimeState.RESTARTING,
+            ReplicaRuntimeState.VERIFYING,
+        ):
+            if state is ReplicaRuntimeState.ISOLATED and key not in self._recovering:
+                # The fault path already settled (or was deferred): take the replica over
+                # now instead of waiting for the next polling round.
+                self._pending_drains.setdefault(key, request)
+                self._handoff_pending_drain(replica, key)
+                task = self._drain_tasks.get(key)
+                if task is not None:
+                    return await asyncio.shield(task)
+            pending = self._pending_drains.get(key)
+            if pending is None:
+                pending = request
+                self._pending_drains[key] = pending
+            return DrainReceipt(
+                replica_key=key,
+                state=state,
+                operation_id=pending.operation_id,
+                outcome="pending",
+                pending=True,
+            )
+        # SERVING or COLD_START: enter DRAINING and run the transition.
+        self._states[key] = ReplicaRuntimeState.DRAINING
+        self._drain_params[key] = request
+        self._drain_progress.pop(key, None)
+        self._drain_receipts.pop(key, None)
+        task = self._schedule_drain(replica, key, request)
+        return await asyncio.shield(task)
+
+    async def request_drain(
+        self,
+        replica_keys: Optional[Iterable[str]] = None,
+        *,
+        node_ids: Optional[Iterable[str]] = None,
+        deadline_s: Optional[float] = None,
+        operation_id: Optional[str] = None,
+        skip_node_local: bool = False,
+    ) -> list[DrainReceipt]:
+        """Gracefully remove supervised replicas (Level 2), idempotently.
+
+        Targets are the given replica keys and/or the replicas on the given node ids;
+        with neither, every supervised replica. Each matched replica yields one
+        receipt (a requested key that matches no supervised replica yields
+        ``outcome="not_found"``). A replica already DRAINING joins the transition in
+        flight, REMOVED/DEAD return their state, and a replica that is rebuilding
+        records a pending drain that takes effect when the rebuild settles instead of
+        registering it. The drain steps are the four of the design: LB CAS removal,
+        bounded drain/abort with a receipt, removal from the weight sync with a
+        mid-sync hold, and verified teardown with resource release."""
+        replicas = self._replicas()
+        by_key = {self._replica_key(replica): replica for replica in replicas}
+        selected: list[str] = []
+        if replica_keys is None and node_ids is None:
+            selected = list(by_key)
+        else:
+            if replica_keys is not None:
+                selected.extend(str(key) for key in replica_keys)
+            if node_ids is not None:
+                wanted_nodes = {str(node_id) for node_id in node_ids if node_id}
+                for key, replica in by_key.items():
+                    if getattr(replica, "server_node_id", None) in wanted_nodes and key not in selected:
+                        selected.append(key)
+        deduped = list(dict.fromkeys(selected))
+        request = _DrainRequest(operation_id=operation_id, deadline_s=deadline_s, skip_node_local=skip_node_local)
+        receipts = await asyncio.gather(
+            *(self._drain_one(key, by_key.get(key), request) for key in deduped)
+        )
+        return list(receipts)
+
+    async def notify_node_drain(
+        self,
+        node_ids: Iterable[str],
+        *,
+        deadline_s: Optional[float] = None,
+        operation_id: Optional[str] = None,
+        skip_node_local: bool = False,
+    ) -> list[DrainReceipt]:
+        """Node-level entry: fan ``request_drain`` out to every supervised replica on
+        ``node_ids`` (a planned node removal, or passive removal of a lost node with
+        ``skip_node_local=True``). Unknown nodes yield no receipts."""
+        node_id_set = {str(node_id) for node_id in node_ids if node_id}
+        if not node_id_set:
+            return []
+        return await self.request_drain(
+            node_ids=node_id_set,
+            deadline_s=deadline_s,
+            operation_id=operation_id,
+            skip_node_local=skip_node_local,
+        )
+
     def _check_all_dead(self) -> None:
         replica_keys = {self._replica_key(r) for r in self._replicas()}
-        dead_keys = {k for k, s in self._states.items() if s == ReplicaRuntimeState.DEAD}
-        if replica_keys and dead_keys >= replica_keys:
+        removed_keys = {k for k, s in self._states.items() if s is ReplicaRuntimeState.REMOVED}
+        dead_keys = {k for k, s in self._states.items() if s is ReplicaRuntimeState.DEAD}
+        # REMOVED replicas were intentionally removed: a pool whose remaining
+        # replicas are all DEAD is fatal, but a pool that is only REMOVED is not.
+        live_keys = replica_keys - removed_keys
+        if live_keys and dead_keys >= live_keys:
             message = "all rollout replicas are DEAD"
             logger.critical(message)
             # Fatal lives on the manager (the membership authority); the
@@ -1374,6 +1956,33 @@ class ReplicaFaultSupervisor:
         """Whether a weight update has to reach the replica: it is serving, or it is
         rebuilt and waits for the update to install its weights."""
         return self._state_of(replica) in _SYNCABLE_STATES
+
+    def is_draining(self, replica) -> bool:
+        """Whether the replica is in the middle of graceful removal."""
+        return self._state_of(replica) is ReplicaRuntimeState.DRAINING
+
+    def is_removed(self, replica) -> bool:
+        """Whether the replica has been gracefully removed from the pool."""
+        return self._state_of(replica) is ReplicaRuntimeState.REMOVED
+
+    def get_membership(self) -> MembershipView:
+        """Sorted replica keys of the supervised pool by lifecycle phase."""
+        phases = ("serving", "draining", "rebuilding", "removed", "dead")
+        buckets: dict[str, list[str]] = {name: [] for name in phases}
+        for replica in self._replicas():
+            key = self._replica_key(replica)
+            state = self._state_of(replica)
+            if state is ReplicaRuntimeState.SERVING:
+                buckets["serving"].append(key)
+            elif state is ReplicaRuntimeState.DRAINING:
+                buckets["draining"].append(key)
+            elif state is ReplicaRuntimeState.REMOVED:
+                buckets["removed"].append(key)
+            elif state is ReplicaRuntimeState.DEAD:
+                buckets["dead"].append(key)
+            else:
+                buckets["rebuilding"].append(key)
+        return MembershipView(**{name: tuple(sorted(keys)) for name, keys in buckets.items()})
 
     def syncable_replicas(self) -> list:
         """The replicas the next weight sync has to reach: those in SERVING or
@@ -1405,7 +2014,13 @@ class ReplicaFaultSupervisor:
         the survivors sync without waiting for the rebuild (which rejoins at
         the following sync); an unproven failure stays with the periodic poll.
         A round that overruns or raises falls back to the last replica states.
-        """
+
+        This call is the update's entry: from here until ``weight_sync_succeeded``
+        the supervisor knows a weight sync is in flight, so a graceful removal
+        arriving mid-sync holds instead of tearing down a replica that is receiving
+        weights."""
+        self._sync_in_flight = True
+        self._sync_idle.clear()
         try:
             await asyncio.wait_for(self.detect_faults(proven_deaths_only=True), timeout=_ENTRY_ROUND_TIMEOUT_S)
         except asyncio.TimeoutError:
@@ -1560,6 +2175,18 @@ class ReplicaFaultSupervisor:
                     f"rollout.fault_tolerance.weight_source must be 'checkpoint' or 'next_weight_sync', "
                     f"got {weight_source!r}"
                 )
+            graceful = getattr(fault_tolerance_cfg, "graceful_removal", None)
+            if graceful is not None:
+                for name in ("drain_timeout_s", "abort_timeout_s", "sync_hold_timeout_s"):
+                    value = _config_value(graceful, name, _GRACEFUL_REMOVAL_DEFAULTS[name])
+                    try:
+                        seconds = float(value)
+                    except (TypeError, ValueError):
+                        seconds = float("nan")
+                    if not (math.isfinite(seconds) and seconds > 0):
+                        raise ValueError(
+                            f"rollout.fault_tolerance.graceful_removal.{name} must be a finite number of seconds > 0"
+                        )
 
     # ── observability ─────────────────────────────────────────────────────────
 

@@ -1034,7 +1034,13 @@ class SGLangHttpServer(BaseRolloutHttpServer):
             await gen_allowed.wait()
         return None
 
-    async def abort_all_requests(self, reject_request: bool = False):
+    async def abort_all_requests(self, reject_request: bool = False, abort_only: bool = False):
+        """Abort and pause generation.
+
+        ``abort_only`` is accepted for the shared abort contract; SGLang has no
+        separate abort-without-pausing admission, so it behaves like ``abort_only=False``.
+        """
+        del abort_only
         if self.node_rank != 0:
             return
         self._rejecting = reject_request
@@ -1213,13 +1219,15 @@ class SGLangReplica(RolloutReplica):
             else f"{server_address}:{server_port}"
         )
 
-    async def abort_all_requests(self, reject_request: bool = False):
+    async def abort_all_requests(self, reject_request: bool = False, abort_only: bool = False):
         """Abort all ongoing generation requests on the primary server.
 
         SGLang control RPCs are only served by the node-rank 0 server for a
         multi-node replica, so avoid broadcasting this call to every server.
+        ``abort_only`` is accepted for the shared abort contract and ignored
+        (SGLang has no abort-without-pausing-admission mode).
         """
-        await self.servers[0].abort_all_requests.remote(reject_request=reject_request)
+        await self.servers[0].abort_all_requests.remote(reject_request=reject_request, abort_only=abort_only)
 
     async def resume_generation(self):
         """Resume generation on the primary server after abort_all_requests."""

@@ -259,8 +259,8 @@ class RolloutReplica(ABC):
     """
 
     _restart_in_progress: bool = False
-    """Re-entry guard for restart(); the supervisor's per-replica mutex is the
-    primary defense, this is the belt-and-braces one."""
+    """Re-entry guard for restart() and teardown(); the supervisor's per-replica
+    mutex is the primary defense, this is the belt-and-braces one."""
 
     def __init__(
         self,
@@ -633,7 +633,7 @@ class RolloutReplica(ABC):
         await self.drain_requests()
         await self.sleep_engines()
 
-    async def abort_all_requests(self, reject_request: bool = False):
+    async def abort_all_requests(self, reject_request: bool = False, abort_only: bool = False):
         """Partial rollout: abort and save all unfinished requests in each rollout server.
 
         Args:
@@ -642,10 +642,22 @@ class RolloutReplica(ABC):
                 replica is leaving the load balancer and no resume is coming soon.
                 Backends that cannot intercept their own admission path log a warning
                 and ignore it.
+            abort_only: Cancel only the in-flight engine requests and leave admission
+                open (graceful removal calls this after the replica is out of the load
+                balancer, once its drain budget expired). Backends without a separate
+                abort-only mode ignore it and close admission as usual.
+
+        Returns:
+            The per-server abort results (backend-specific; ``None`` entries are allowed).
         """
-        await asyncio.gather(
-            *[server.abort_all_requests.remote(reject_request=reject_request) for server in self.servers]
-        )
+        calls = [
+            server.abort_all_requests.remote(reject_request=reject_request, abort_only=True)
+            if abort_only
+            else server.abort_all_requests.remote(reject_request=reject_request)
+            for server in self.servers
+        ]
+        results = await asyncio.gather(*calls)
+        return list(results)
 
     async def resume_generation(self):
         """Resume generation on all servers after abort_all_requests."""
@@ -724,56 +736,9 @@ class RolloutReplica(ABC):
         launch_kwargs = {"weight_source": weight_source} if weight_source is not None else {}
         self._restart_in_progress = True
         try:
-            old_server = self.servers[0] if self.servers else None
-            old_workers = list(self.workers)
-
-            server_identity = None
-            if old_server is not None:
-                # S1: verified shutdown — engine-owned children exit under the
-                # accounting ladder. Only a dead actor is swallowed without a
-                # witness; an unanswered or refused shutdown fails closed (DEAD).
-                shutdown_timed_out = False
-                try:
-                    server_identity = await asyncio.wait_for(old_server.shutdown.remote(), timeout=cleanup_timeout_s)
-                except asyncio.TimeoutError:
-                    shutdown_timed_out = True
-                    logger.warning(
-                        "server actor shutdown timed out; killing actor and failing closed without process witness"
-                    )
-                except ray.exceptions.RayActorError:
-                    logger.warning(
-                        "server actor shutdown unavailable (dead actor); "
-                        "continuing teardown with kill and terminal wait"
-                    )
-                except Exception as exc:
-                    raise ReplicaTeardownError(f"replica {self.replica_rank}: server shutdown refused ({exc})") from exc
-                # S2: kill the server actor; the bounded terminal wait is required
-                # because Ray GCS can publish DEAD before the OS process dies.
-                await asyncio.to_thread(ray.kill, old_server, no_restart=True)
-                await _wait_actor_terminal(old_server, timeout=server_kill_timeout_s)
-                if shutdown_timed_out:
-                    raise ReplicaTeardownError(
-                        f"replica {self.replica_rank}: server shutdown timed out without a process witness; "
-                        "refusing to relaunch on the same devices"
-                    )
-            if server_identity is not None:
-                # S3: confirm the old server process has left the replica's node — the
-                # replacement is about to use the same devices and the port.
-                pid, create_time = server_identity
-                try:
-                    await confirm_process_dead(self.server_node_id, pid, create_time)
-                except Exception as exc:
-                    raise ReplicaTeardownError(
-                        f"replica {self.replica_rank}: old server process could not be confirmed dead ({exc})"
-                    ) from exc
-            # S4: kill the remaining checkpoint-engine actors — a fault that
-            # killed one worker is not disprovable for its siblings (clean slate).
-            for worker in old_workers:
-                try:
-                    await asyncio.to_thread(ray.kill, worker, no_restart=True)
-                except Exception:
-                    logger.warning("failed to kill a checkpoint-engine worker; terminal wait follows", exc_info=True)
-            await asyncio.gather(*[_wait_actor_terminal(w, timeout=server_kill_timeout_s) for w in old_workers])
+            await self._teardown_runtime(
+                cleanup_timeout_s=cleanup_timeout_s, server_kill_timeout_s=server_kill_timeout_s
+            )
             # S5: respawn the checkpoint-engine workers on the same resource pool (a replica
             # that runs server-driven weight sync has none and only refreshes its placements).
             master_addr_port = await self._standalone_master_addr_port()
@@ -799,6 +764,133 @@ class RolloutReplica(ABC):
             raise
         finally:
             self._restart_in_progress = False
+
+    async def teardown(
+        self,
+        *,
+        skip_node_local: bool = False,
+        cleanup_timeout_s: float = 60.0,
+        server_kill_timeout_s: float = 10.0,
+    ) -> None:
+        """Verified teardown of a replica leaving the pool (graceful removal / scale-in).
+
+        Shares the fail-closed teardown ladder of :meth:`restart` (verified shutdown ->
+        actor kill with bounded terminal wait -> node-local process-death confirmation ->
+        checkpoint-engine worker kill), then releases the placement groups the replica
+        owns. Unlike ``restart`` it does not relaunch, and a failed teardown keeps the
+        server/worker handles so a retry of the ladder (a later drain request) starts
+        from the same state.
+
+        ``skip_node_local=True`` is the passive removal of a replica whose node is gone:
+        the node-local process confirmation and the shutdown RPC cannot complete there,
+        so they are skipped, the kills are best-effort without terminal waits, and the
+        placement-group release is best-effort instead of fail-closed.
+        """
+        if self._restart_in_progress:
+            raise ReplicaRestartError(f"replica {self.replica_rank}: restart or teardown already in progress")
+        self._restart_in_progress = True
+        try:
+            await self._teardown_runtime(
+                cleanup_timeout_s=cleanup_timeout_s,
+                server_kill_timeout_s=server_kill_timeout_s,
+                skip_node_local=skip_node_local,
+            )
+            await self._release_resources(skip_node_local=skip_node_local)
+            self._reset_server_state()
+            self.workers = []
+            self.placements = []
+        finally:
+            self._restart_in_progress = False
+
+    async def _teardown_runtime(
+        self,
+        *,
+        cleanup_timeout_s: float,
+        server_kill_timeout_s: float,
+        skip_node_local: bool = False,
+    ) -> None:
+        """Steps S1-S4 of the teardown ladder (verified shutdown -> killed actors ->
+        process witness -> killed checkpoint-engine workers).
+
+        ``skip_node_local=True`` skips the steps that need the replica's node alive
+        (shutdown RPC, node-local process witness) and kills the actors best-effort
+        without terminal waits: a dead node's actors are already gone or unreachable.
+        """
+        old_server = self.servers[0] if self.servers else None
+        old_workers = list(self.workers)
+
+        if skip_node_local:
+            for actor in ([old_server] if old_server is not None else []) + old_workers:
+                try:
+                    await asyncio.to_thread(ray.kill, actor, no_restart=True)
+                except Exception:
+                    logger.debug("best-effort kill of an actor on a lost node failed", exc_info=True)
+            return
+
+        server_identity = None
+        if old_server is not None:
+            # S1: verified shutdown — engine-owned children exit under the
+            # accounting ladder. Only a dead actor is swallowed without a
+            # witness; an unanswered or refused shutdown fails closed (DEAD).
+            shutdown_timed_out = False
+            try:
+                server_identity = await asyncio.wait_for(old_server.shutdown.remote(), timeout=cleanup_timeout_s)
+            except asyncio.TimeoutError:
+                shutdown_timed_out = True
+                logger.warning(
+                    "server actor shutdown timed out; killing actor and failing closed without process witness"
+                )
+            except ray.exceptions.RayActorError:
+                logger.warning(
+                    "server actor shutdown unavailable (dead actor); continuing teardown with kill and terminal wait"
+                )
+            except Exception as exc:
+                raise ReplicaTeardownError(f"replica {self.replica_rank}: server shutdown refused ({exc})") from exc
+            # S2: kill the server actor; the bounded terminal wait is required
+            # because Ray GCS can publish DEAD before the OS process dies.
+            await asyncio.to_thread(ray.kill, old_server, no_restart=True)
+            await _wait_actor_terminal(old_server, timeout=server_kill_timeout_s)
+            if shutdown_timed_out:
+                raise ReplicaTeardownError(
+                    f"replica {self.replica_rank}: server shutdown timed out without a process witness; "
+                    "refusing to relaunch on the same devices"
+                )
+        if server_identity is not None:
+            # S3: confirm the old server process has left the replica's node — the
+            # replacement is about to use the same devices and the port.
+            pid, create_time = server_identity
+            try:
+                await confirm_process_dead(self.server_node_id, pid, create_time)
+            except Exception as exc:
+                raise ReplicaTeardownError(
+                    f"replica {self.replica_rank}: old server process could not be confirmed dead ({exc})"
+                ) from exc
+        # S4: kill the remaining checkpoint-engine actors — a fault that
+        # killed one worker is not disprovable for its siblings (clean slate).
+        for worker in old_workers:
+            try:
+                await asyncio.to_thread(ray.kill, worker, no_restart=True)
+            except Exception:
+                logger.warning("failed to kill a checkpoint-engine worker; terminal wait follows", exc_info=True)
+        await asyncio.gather(*[_wait_actor_terminal(w, timeout=server_kill_timeout_s) for w in old_workers])
+
+    async def _release_resources(self, *, skip_node_local: bool) -> None:
+        """Release the placement groups the replica owns after its actors are gone.
+
+        ``remove_placement_group`` is a blocking Ray call, so it runs off the manager
+        actor's event loop. On a lost node the release is best-effort: the engine
+        actors are already gone with the node, and a failed release must not keep the
+        replica from being marked REMOVED. On a live node its failure fails closed.
+        """
+        try:
+            await asyncio.to_thread(self.release_standalone_resources)
+        except Exception as exc:
+            if skip_node_local:
+                logger.warning("best-effort placement-group release failed (non-fatal)", exc_info=True)
+                return
+            raise ReplicaTeardownError(
+                f"replica {self.replica_rank}: placement-group release failed ({exc})"
+            ) from exc
 
     def _reset_server_state(self) -> None:
         """Drop all server registration state (no half-updated fields survive a failed restart).

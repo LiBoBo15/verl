@@ -1231,3 +1231,433 @@ def test_noop_infra_control_plane_is_inert():
         assert events == []
 
     asyncio.run(scenario())
+
+
+# ── Level 2 graceful removal ─────────────────────────────────────────────────
+
+
+class _DrainReplica(_FakeRolloutReplica):
+    """Fake supervised replica recording the graceful-removal edges."""
+
+    def __init__(self, rank, suffix="", node_id=None):
+        super().__init__(rank, suffix)
+        self.server_node_id = node_id
+        self.drain_calls = 0
+        self.abort_calls = []
+        self.teardown_calls = []
+        self.restart_calls = 0
+        self.drain_gate = None
+        self.abort_result = {"aborted_count": 0, "request_ids": [], "server_results": []}
+
+    async def check_health(self):
+        return None
+
+    async def restart(self, *, weight_source=None):
+        self.restart_calls += 1
+
+    async def drain_requests(self):
+        self.drain_calls += 1
+        if self.drain_gate is not None:
+            await self.drain_gate.wait()
+
+    async def abort_all_requests(self, reject_request=False, abort_only=False):
+        self.abort_calls.append((reject_request, abort_only))
+        return self.abort_result
+
+    async def teardown(self, *, skip_node_local=False):
+        self.teardown_calls.append(skip_node_local)
+
+
+def _drain_supervisor(**graceful):
+    timeouts = {"drain_timeout_s": 5.0, "abort_timeout_s": 1.0, "sync_hold_timeout_s": 5.0}
+    timeouts.update(graceful)
+    config = SimpleNamespace(graceful_removal=SimpleNamespace(**timeouts))
+    return _supervisor_with_fake_manager(config=config)
+
+
+async def _wait_until(predicate, timeout=2.0):
+    deadline = time.monotonic() + timeout
+    while not predicate():
+        if time.monotonic() > deadline:
+            raise AssertionError("condition was not reached in time")
+        await asyncio.sleep(0.005)
+
+
+def test_drain_is_idempotent_and_concurrent_requests_share_one_transition():
+    supervisor, manager = _drain_supervisor()
+    replica = _DrainReplica(0, node_id="node-a")
+    manager.replicas = [replica]
+
+    async def scenario():
+        gate = asyncio.Event()
+        replica.drain_gate = gate
+        first = asyncio.create_task(supervisor.request_drain(["0"], operation_id="op-1"))
+        await _wait_until(lambda: replica.drain_calls == 1)
+        second = asyncio.create_task(supervisor.request_drain(["0"], operation_id="op-2"))
+        await asyncio.sleep(0)
+        gate.set()
+        (first_receipt,), (second_receipt,) = await asyncio.gather(first, second)
+        assert first_receipt.outcome == second_receipt.outcome == "drained"
+        assert first_receipt.operation_id == second_receipt.operation_id == "op-1"
+        assert replica.drain_calls == 1 and replica.abort_calls == []
+        assert replica.teardown_calls == [False]
+        assert supervisor.get_state("0") is ReplicaRuntimeState.REMOVED
+        assert supervisor.is_removed(replica) and not supervisor.is_syncable(replica)
+
+        # An idempotent re-request returns the stored final receipt without touching the replica.
+        (again,) = await supervisor.request_drain(["0"])
+        assert again == first_receipt
+        assert replica.teardown_calls == [False]
+
+        # Unknown keys report not_found; a DEAD replica is terminal and never torn down.
+        (missing,) = await supervisor.request_drain(["404"])
+        assert (missing.outcome, missing.state) == ("not_found", None)
+        dead = _DrainReplica(1, node_id="node-a")
+        manager.replicas.append(dead)
+        supervisor._states["1"] = ReplicaRuntimeState.DEAD
+        (dead_receipt,) = await supervisor.request_drain(["1"])
+        assert (dead_receipt.outcome, dead_receipt.state) == ("dead", ReplicaRuntimeState.DEAD)
+        assert dead.teardown_calls == []
+
+    asyncio.run(scenario())
+
+
+def test_drain_timeout_aborts_only_with_a_receipt():
+    supervisor, manager = _drain_supervisor(drain_timeout_s=0.02)
+    replica = _DrainReplica(0)
+    replica.abort_result = {
+        "aborted_count": 2,
+        "request_ids": ["r1", "r2"],
+        "server_results": [{"aborted_count": 2}],
+    }
+    manager.replicas = [replica]
+
+    async def scenario():
+        replica.drain_gate = asyncio.Event()  # never set: the drain budget expires
+        (receipt,) = await supervisor.request_drain(["0"], operation_id="op-abort")
+        assert receipt.outcome == "aborted"
+        assert receipt.aborted and not receipt.drained
+        assert receipt.aborted_count == 2
+        assert receipt.request_ids == ("r1", "r2")
+        assert receipt.server_results == ({"aborted_count": 2},)
+        assert replica.abort_calls == [(True, True)]  # reject_request=True, abort_only=True
+        assert replica.teardown_calls == [False]
+        assert supervisor.get_state("0") is ReplicaRuntimeState.REMOVED
+
+    asyncio.run(scenario())
+
+
+def test_mid_sync_hold_waits_and_resumes_without_repeating_the_drain():
+    supervisor, manager = _drain_supervisor(sync_hold_timeout_s=0.03)
+    replica = _DrainReplica(0)
+    manager.replicas = [replica]
+    supervisor._sync_in_flight = True
+    supervisor._sync_idle.clear()
+
+    async def scenario():
+        (held,) = await supervisor.request_drain(["0"], operation_id="op-hold")
+        assert held.outcome == "held" and held.held
+        assert held.state is ReplicaRuntimeState.DRAINING
+        assert replica.drain_calls == 1 and replica.teardown_calls == []
+        assert supervisor.is_draining(replica)
+        await supervisor.weight_sync_succeeded()  # no version stamp still clears the marker
+        assert supervisor._sync_in_flight is False
+        (resumed,) = await supervisor.request_drain(["0"])
+        assert resumed.outcome == "drained" and resumed.state is ReplicaRuntimeState.REMOVED
+        assert resumed.operation_id == "op-hold"
+        assert replica.drain_calls == 1
+        assert replica.teardown_calls == [False]
+
+    asyncio.run(scenario())
+    assert supervisor._sync_idle.is_set()
+
+
+def test_a_mid_sync_drain_resumes_when_the_weight_sync_completes():
+    supervisor, manager = _drain_supervisor(sync_hold_timeout_s=5.0)
+    replica = _DrainReplica(0)
+    manager.replicas = [replica]
+    supervisor._sync_in_flight = True
+    supervisor._sync_idle.clear()
+
+    async def scenario():
+        task = asyncio.create_task(supervisor.request_drain(["0"]))
+        await _wait_until(lambda: supervisor._drain_progress.get("0", {}).get("sync_notified"))
+        assert replica.drain_calls == 1 and replica.teardown_calls == []
+        await supervisor.weight_sync_succeeded()
+        (receipt,) = await asyncio.wait_for(task, timeout=2.0)
+        assert receipt.outcome == "drained" and receipt.state is ReplicaRuntimeState.REMOVED
+        assert replica.teardown_calls == [False]
+
+    asyncio.run(scenario())
+
+
+def test_weight_sync_entry_and_completion_bracket_the_in_flight_hold(monkeypatch):
+    supervisor, manager = _drain_supervisor()
+    replica = _DrainReplica(0)
+    manager.replicas = [replica]
+    monkeypatch.setattr(ft_module, "_query_ray_node_records", lambda: [])
+
+    async def scenario():
+        assert await supervisor.probe_syncable_replicas() == [replica]
+        assert supervisor._sync_in_flight and not supervisor._sync_idle.is_set()
+        await supervisor.weight_sync_succeeded(None)
+        assert not supervisor._sync_in_flight and supervisor._sync_idle.is_set()
+
+    asyncio.run(scenario())
+
+
+def test_a_drain_requested_during_rebuild_removes_instead_of_registering():
+    supervisor, manager = _drain_supervisor()
+    replica = _DrainReplica(0)
+    manager.replicas = [replica]
+    registered = []
+    supervisor._register = lambda replica, key: _async_value(registered.append(key))
+
+    async def scenario():
+        supervisor._states["0"] = ReplicaRuntimeState.RESTARTING
+        (pending,) = await supervisor.request_drain(["0"], operation_id="op-pending")
+        assert (pending.outcome, pending.pending) == ("pending", True)
+        assert pending.state is ReplicaRuntimeState.RESTARTING
+        assert replica.teardown_calls == []
+
+        # The rebuild settles at COLD_START; the poll hands the pending drain over
+        # before any promotion can register the replica.
+        supervisor._states["0"] = ReplicaRuntimeState.COLD_START
+        assert await supervisor._probe_and_classify(replica, "0") is None
+        await asyncio.gather(*list(supervisor._drain_tasks.values()))
+        assert supervisor.get_state("0") is ReplicaRuntimeState.REMOVED
+        assert registered == []
+        assert replica.teardown_calls == [False]
+
+    asyncio.run(scenario())
+
+
+def test_a_rebuilt_replica_with_a_pending_drain_is_drained_instead_of_registered():
+    supervisor, manager = _drain_supervisor()
+    replica = _DrainReplica(0)
+    manager.replicas = [replica]
+    registered = []
+    supervisor._register = lambda replica, key: _async_value(registered.append(key))
+    replica.servers = [SimpleNamespace(get_global_steps=SimpleNamespace(remote=lambda: _async_value(8)))]
+
+    async def scenario():
+        supervisor._states["0"] = ReplicaRuntimeState.VERIFYING
+        supervisor._pending_drains["0"] = ft_module._DrainRequest(operation_id="op-verify")
+        assert await supervisor._promote(replica, "0", 8) is False
+        await asyncio.gather(*list(supervisor._drain_tasks.values()))
+        assert registered == []
+        assert supervisor.get_state("0") is ReplicaRuntimeState.REMOVED
+        assert replica.teardown_calls == [False]
+
+    asyncio.run(scenario())
+
+
+def test_a_drain_pending_on_an_isolated_replica_skips_the_restart():
+    supervisor, manager = _drain_supervisor()
+    replica = _DrainReplica(0)
+    manager.replicas = [replica]
+    supervisor._isolate = lambda replica, key: _async_value(None)
+
+    async def scenario():
+        supervisor._states["0"] = ReplicaRuntimeState.ISOLATED
+        supervisor._pending_drains["0"] = ft_module._DrainRequest(operation_id="op-iso")
+        evidence = FaultEvidence(source="detect_faults", error_class="deferred_recovery_retry")
+        await supervisor._handle_confirmed_fault(replica, "0", evidence)
+        await asyncio.gather(*list(supervisor._drain_tasks.values()))
+        assert replica.restart_calls == 0
+        assert supervisor.get_state("0") is ReplicaRuntimeState.REMOVED
+        assert replica.teardown_calls == [False]
+
+    asyncio.run(scenario())
+
+
+def test_request_drain_on_an_isolated_replica_removes_it_without_a_poll():
+    supervisor, manager = _drain_supervisor()
+    replica = _DrainReplica(0)
+    manager.replicas = [replica]
+    supervisor._states["0"] = ReplicaRuntimeState.ISOLATED
+
+    async def scenario():
+        (receipt,) = await supervisor.request_drain(["0"])
+        assert receipt.outcome == "drained"
+        assert supervisor.get_state("0") is ReplicaRuntimeState.REMOVED
+        assert replica.teardown_calls == [False]
+
+    asyncio.run(scenario())
+
+
+def test_a_fault_taking_over_a_draining_replica_wins_over_the_drain():
+    supervisor, manager = _drain_supervisor()
+    replica = _DrainReplica(0)
+    manager.replicas = [replica]
+
+    async def scenario():
+        gate = asyncio.Event()
+        replica.drain_gate = gate
+        task = asyncio.create_task(supervisor.request_drain(["0"]))
+        await _wait_until(lambda: replica.drain_calls == 1)
+        supervisor._states["0"] = ReplicaRuntimeState.ISOLATED
+        supervisor._incarnations["0"] = supervisor._incarnations.get("0", 0) + 1
+        gate.set()
+        (receipt,) = await task
+        assert receipt.outcome == "state_changed"
+        assert receipt.state is ReplicaRuntimeState.ISOLATED
+        assert replica.teardown_calls == []
+        assert supervisor.get_state("0") is ReplicaRuntimeState.ISOLATED
+
+    asyncio.run(scenario())
+
+
+def test_node_drain_fans_out_to_supervised_replicas_on_the_node():
+    supervisor, manager = _drain_supervisor()
+    a0 = _DrainReplica(0, node_id="node-a")
+    a1 = _DrainReplica(1, node_id="node-a")
+    b2 = _DrainReplica(2, node_id="node-b")
+    manager.replicas = [a0, a1, b2]
+
+    async def scenario():
+        receipts = await supervisor.notify_node_drain(["node-a"], operation_id="op-node")
+        by_key = {receipt.replica_key: receipt for receipt in receipts}
+        assert set(by_key) == {"0", "1"}
+        assert all(receipt.outcome == "drained" for receipt in receipts)
+        # The already-REMOVED replica 0 returns its stored receipt idempotently.
+        assert by_key["0"].operation_id == "op-node"
+        assert (a0.teardown_calls, a1.teardown_calls, b2.teardown_calls) == ([False], [False], [])
+        assert supervisor.get_state("2") is ReplicaRuntimeState.SERVING
+        assert await supervisor.notify_node_drain(["node-unknown"]) == []
+        # An idempotent second notification returns the stored receipt for both.
+        again = await supervisor.notify_node_drain(["node-a"])
+        assert {r.replica_key: r.operation_id for r in again} == {"0": "op-node", "1": "op-node"}
+
+    asyncio.run(scenario())
+
+
+def test_cold_start_replica_can_be_drained():
+    supervisor, manager = _drain_supervisor()
+    replica = _DrainReplica(0)
+    manager.replicas = [replica]
+    supervisor._states["0"] = ReplicaRuntimeState.COLD_START
+
+    async def scenario():
+        (receipt,) = await supervisor.request_drain(["0"])
+        assert receipt.outcome == "drained"
+        assert replica.teardown_calls == [False]
+        assert supervisor.get_state("0") is ReplicaRuntimeState.REMOVED
+
+    asyncio.run(scenario())
+
+
+def test_membership_partitions_replicas_by_lifecycle_phase():
+    supervisor, manager = _drain_supervisor()
+    replicas = [_DrainReplica(rank) for rank in range(8)]
+    manager.replicas = list(replicas)
+    states = [
+        ReplicaRuntimeState.SERVING,
+        ReplicaRuntimeState.DRAINING,
+        ReplicaRuntimeState.ISOLATED,
+        ReplicaRuntimeState.RESTARTING,
+        ReplicaRuntimeState.COLD_START,
+        ReplicaRuntimeState.VERIFYING,
+        ReplicaRuntimeState.REMOVED,
+        ReplicaRuntimeState.DEAD,
+    ]
+    for rank, state in enumerate(states):
+        supervisor._states[str(rank)] = state
+
+    view = supervisor.get_membership()
+    assert view.serving == ("0",)
+    assert view.draining == ("1",)
+    assert view.rebuilding == ("2", "3", "4", "5")
+    assert view.removed == ("6",)
+    assert view.dead == ("7",)
+    assert supervisor.is_draining(replicas[1]) and supervisor.is_removed(replicas[6])
+
+
+def test_draining_leaves_the_syncable_set_and_bumps_the_generation():
+    supervisor, manager = _drain_supervisor()
+    replica = _DrainReplica(0)
+    manager.replicas = [replica]
+    assert supervisor.syncable_replicas() == [replica]
+    assert manager._group_generation == 0
+
+    async def scenario():
+        (receipt,) = await supervisor.request_drain(["0"])
+        assert receipt.outcome == "drained"
+
+    asyncio.run(scenario())
+    assert manager._group_generation == 1
+    assert supervisor.syncable_replicas() == []
+    assert supervisor.is_syncable(replica) is False
+
+
+def test_intentional_removal_does_not_mark_the_pool_fatal():
+    supervisor, manager = _drain_supervisor()
+    manager.replicas = [_DrainReplica(0), _DrainReplica(1)]
+    supervisor._states["0"] = ReplicaRuntimeState.REMOVED
+    supervisor._states["1"] = ReplicaRuntimeState.REMOVED
+    supervisor._check_all_dead()
+    assert manager._fatal_error is None
+    supervisor._states["1"] = ReplicaRuntimeState.DEAD
+    supervisor._check_all_dead()
+    assert "all rollout replicas are DEAD" in manager._fatal_error
+
+
+def test_graceful_removal_timeouts_are_validated():
+    for name in ("drain_timeout_s", "abort_timeout_s", "sync_hold_timeout_s"):
+        for bad in (0.0, -1.0, float("inf"), float("nan"), "soon"):
+            rollout_cfg = SimpleNamespace(
+                name="vllm",
+                nnodes=1,
+                checkpoint_engine=SimpleNamespace(backend="nccl"),
+                fault_tolerance=SimpleNamespace(
+                    enabled=True, graceful_removal=SimpleNamespace(**{name: bad})
+                ),
+            )
+            with pytest.raises(ValueError, match=f"graceful_removal.{name}"):
+                ReplicaFaultSupervisor.validate_applicability(rollout_cfg)
+    valid = SimpleNamespace(
+        name="vllm",
+        nnodes=1,
+        checkpoint_engine=SimpleNamespace(backend="nccl"),
+        fault_tolerance=SimpleNamespace(
+            enabled=True,
+            graceful_removal=SimpleNamespace(drain_timeout_s=1.0, abort_timeout_s=2.0, sync_hold_timeout_s=3.0),
+        ),
+    )
+    ReplicaFaultSupervisor.validate_applicability(valid)
+
+
+def test_teardown_skips_node_local_work_on_a_lost_node(replica, monkeypatch):
+    killed, released = [], []
+    monkeypatch.setattr(replica_module.ray, "kill", lambda actor, no_restart=False: killed.append(actor))
+
+    async def must_not_confirm(*args, **kwargs):
+        raise AssertionError("node-local process confirmation must be skipped on a lost node")
+
+    monkeypatch.setattr(replica_module, "confirm_process_dead", must_not_confirm)
+    monkeypatch.setattr(replica_module, "remove_placement_group", lambda pg: released.append(pg))
+    replica._owns_standalone_resource_pool = True
+    server, worker = SimpleNamespace(tag="server"), SimpleNamespace(tag="worker")
+    replica.servers = [server]
+    replica.workers = [worker]
+
+    asyncio.run(replica.teardown(skip_node_local=True))
+
+    assert killed == [server, worker]
+    assert released == ["pool-pg"]
+    assert replica.servers == [] and replica.workers == []
+    assert replica._restart_in_progress is False
+
+
+def test_teardown_resource_release_is_fail_closed_only_on_a_live_node(replica, monkeypatch):
+    replica._owns_standalone_resource_pool = True
+    replica.servers = []
+    replica.workers = []
+
+    def refuse_release(pg):
+        raise RuntimeError("placement group is gone")
+
+    monkeypatch.setattr(replica_module, "remove_placement_group", refuse_release)
+    with pytest.raises(ReplicaRestartError, match="placement-group release failed"):
+        asyncio.run(replica.teardown())
+    asyncio.run(replica.teardown(skip_node_local=True))  # best-effort on a lost node

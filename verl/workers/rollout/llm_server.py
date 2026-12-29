@@ -23,6 +23,7 @@ import asyncio
 import logging
 import os
 import time
+from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from typing import Any, Optional
 from uuid import uuid4
@@ -882,6 +883,55 @@ class LLMServerManager:
         if self.fault_supervisor is None:
             return
         await self.fault_supervisor.weight_sync_succeeded(global_steps)
+
+    async def request_drain(
+        self,
+        replica_keys: Optional[Iterable[str]] = None,
+        *,
+        node_ids: Optional[Iterable[str]] = None,
+        deadline_s: Optional[float] = None,
+        operation_id: Optional[str] = None,
+        skip_node_local: bool = False,
+    ):
+        """Graceful removal (Level 2) of the supervised replicas matching the
+        requested keys and/or node ids. Returns one receipt per replica."""
+        if self.fault_supervisor is None:
+            raise NotImplementedError("rollout.fault_tolerance is not enabled on this manager")
+        return await self.fault_supervisor.request_drain(
+            replica_keys,
+            node_ids=node_ids,
+            deadline_s=deadline_s,
+            operation_id=operation_id,
+            skip_node_local=skip_node_local,
+        )
+
+    async def notify_node_drain(
+        self,
+        node_ids: Iterable[str],
+        *,
+        deadline_s: Optional[float] = None,
+        operation_id: Optional[str] = None,
+        skip_node_local: bool = False,
+    ):
+        """Node-level drain entry: gracefully remove every supervised replica on
+        the given nodes. Returns one receipt per matched replica."""
+        if self.fault_supervisor is None:
+            raise NotImplementedError("rollout.fault_tolerance is not enabled on this manager")
+        return await self.fault_supervisor.notify_node_drain(
+            node_ids,
+            deadline_s=deadline_s,
+            operation_id=operation_id,
+            skip_node_local=skip_node_local,
+        )
+
+    def get_membership(self):
+        """Lifecycle partition of the supervised replicas (an empty view without
+        a supervisor)."""
+        if self.fault_supervisor is None:
+            from verl.workers.rollout.fault_tolerance import MembershipView
+
+            return MembershipView()
+        return self.fault_supervisor.get_membership()
 
     # ── pools: replica lifecycle ────────────────────────────────────────────
 

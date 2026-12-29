@@ -83,8 +83,12 @@ class BaseRolloutHttpServer(ABC):
         """Restore KV cache GPU memory after a weight sync."""
 
     @abstractmethod
-    async def abort_all_requests(self, *, reject_request: bool = False) -> Any:
-        """Abort in-flight requests and close request admission."""
+    async def abort_all_requests(self, *, reject_request: bool = False, abort_only: bool = False) -> Any:
+        """Abort in-flight requests and close request admission.
+
+        ``abort_only=True`` cancels only in-flight work and leaves admission open;
+        backends without that mode ignore it.
+        """
 
     @abstractmethod
     async def resume_generation(self) -> None:

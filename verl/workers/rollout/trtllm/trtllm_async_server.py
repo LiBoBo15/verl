@@ -386,14 +386,17 @@ class TRTLLMHttpServer:
         """Set the global steps of the model weights."""
         self.global_steps = global_steps
 
-    async def abort_all_requests(self, reject_request: bool = False):
+    async def abort_all_requests(self, reject_request: bool = False, abort_only: bool = False):
         """Abort all in-flight requests and block new ones. Call resume_generation() to unblock.
 
         Args:
             reject_request: Fail requests that arrive while generation is blocked instead of
                 holding them. Pass True when this server is leaving the load balancer with no
                 resume coming soon, so the client re-routes them to an active replica.
+            abort_only: Accepted for the shared abort contract and ignored; TRT-LLM has no
+                abort-without-blocking-admission mode, so it behaves like ``abort_only=False``.
         """
+        del abort_only
         self._generation_allowed.clear()
         self._rejecting = reject_request
         await self.llm.pause_generation()

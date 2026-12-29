@@ -367,6 +367,11 @@ actor_rollout_ref:
       max_restarts: 3
       probe_interval_s: 5.0
       max_request_replays: 3
+      graceful_removal:
+        _target_: verl.workers.config.GracefulRemovalConfig
+        drain_timeout_s: 60.0
+        abort_timeout_s: 10.0
+        sync_hold_timeout_s: 600.0
     profiler:
       _target_: verl.utils.profiler.ProfilerConfig
       tool: ${oc.select:global_profiler.tool,null}
